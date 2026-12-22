@@ -58,3 +58,14 @@ impl Drop for SingleInstanceGuard {
         self.release();
     }
 }
+
+// SAFETY: The named mutex is created with `bInitialOwner = false` (never locked/owned by a
+// specific thread) and the only operation performed on the HANDLE is `CloseHandle`, which is
+// thread-safe from any thread in the same process on Windows.
+#[allow(unsafe_code)]
+unsafe impl Send for SingleInstanceGuard {}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<SingleInstanceGuard>();
+};
