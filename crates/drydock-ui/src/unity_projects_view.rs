@@ -19,12 +19,12 @@ use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    Window, div, px,
+    Window, div, img, px,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::format::open_folder_in_file_manager;
+use crate::format::{UiIconCache, open_folder_in_file_manager};
 use crate::quick_launcher::QuickLauncherCallback;
 
 struct EditingProject {
@@ -40,6 +40,7 @@ pub struct UnityProjectsView {
     engine: Arc<Engine>,
     tokio: TokioHandle,
     install_req_tx: UnboundedSender<QuickLauncherCallback>,
+    icon_cache: Arc<UiIconCache>,
     snapshot: EngineSnapshot,
 
     search_input: Entity<InputState>,
@@ -59,6 +60,7 @@ impl UnityProjectsView {
         engine: Arc<Engine>,
         tokio: TokioHandle,
         install_req_tx: UnboundedSender<QuickLauncherCallback>,
+        icon_cache: Arc<UiIconCache>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -96,6 +98,7 @@ impl UnityProjectsView {
             engine,
             tokio,
             install_req_tx,
+            icon_cache,
             snapshot,
             search_input,
             search_query: String::new(),
@@ -601,6 +604,10 @@ impl UnityProjectsView {
             }
         }
 
+        let editor_icon = matched_editor
+            .or_else(|| editors.first())
+            .and_then(|e| self.icon_cache.get(&e.exe_path, &self.snapshot.file_icons));
+
         v_flex()
             .w_full()
             .rounded_xl()
@@ -631,7 +638,12 @@ impl UnityProjectsView {
                                     .border_color(cx.theme().border)
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(IconName::Cpu)),
+                                    .map(|tile| match editor_icon {
+                                        Some(icon_img) => {
+                                            tile.child(img(icon_img).size(px(26.0)).rounded_md())
+                                        }
+                                        None => tile.child(Icon::new(IconName::Cpu)),
+                                    }),
                             )
                             .child(
                                 v_flex()

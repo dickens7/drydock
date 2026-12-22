@@ -28,6 +28,7 @@ pub struct QuickLaunchItem {
     pub launch_count: u32,
     pub last_launched_ms: i64,
     pub open_dir_path: Option<PathBuf>,
+    pub icon_path: Option<PathBuf>,
     pub search_keys: PinyinKeys,
 }
 

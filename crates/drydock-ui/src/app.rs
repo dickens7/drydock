@@ -35,7 +35,7 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::format::{
-    format_bytes, kind_badge, load_brand_icon, open_folder_in_file_manager, source_health_label,
+    UiIconCache, format_bytes, kind_badge, load_brand_icon, open_folder_in_file_manager, source_health_label,
     source_kind_label, task_phase_label,
 };
 use crate::packager_view::PackagerView;
@@ -86,6 +86,7 @@ pub struct DrydockApp {
     single_instance: Arc<Mutex<Option<SingleInstanceGuard>>>,
     desktop: Arc<DesktopService>,
     desktop_tx: UnboundedSender<DesktopEvent>,
+    icon_cache: Arc<UiIconCache>,
     brand_icon: Arc<Image>,
     packager_enabled: bool,
     packager_view: Option<Entity<PackagerView>>,
@@ -135,6 +136,7 @@ impl DrydockApp {
         desktop: Arc<DesktopService>,
         desktop_tx: UnboundedSender<DesktopEvent>,
         install_req_tx: UnboundedSender<QuickLauncherCallback>,
+        icon_cache: Arc<UiIconCache>,
         packager_enabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -201,7 +203,8 @@ impl DrydockApp {
         let unity_projects_view = {
             let eng_u = Arc::clone(&engine);
             let tk_u = tokio.clone();
-            cx.new(|cx| UnityProjectsView::new(eng_u, tk_u, install_req_tx, window, cx))
+            let ic_u = Arc::clone(&icon_cache);
+            cx.new(|cx| UnityProjectsView::new(eng_u, tk_u, install_req_tx, ic_u, window, cx))
         };
 
         // Bridge Engine watch channel into GPUI entity notifications.
@@ -249,6 +252,7 @@ impl DrydockApp {
             single_instance,
             desktop,
             desktop_tx,
+            icon_cache,
             brand_icon: load_brand_icon(),
             packager_enabled,
             packager_view,
@@ -1779,6 +1783,16 @@ impl DrydockApp {
                 )
         });
 
+        let icon_source = if let Some(inst) = installed {
+            self.snapshot
+                .installed_app_icon_path(self.engine.layout(), &app.id, inst)
+        } else {
+            self.snapshot.catalog_icon_path(&app.id)
+        };
+        let native_icon = icon_source
+            .as_deref()
+            .and_then(|p| self.icon_cache.get(p, &self.snapshot.file_icons));
+
         v_flex()
             .w_full()
             .rounded_xl()
@@ -1809,7 +1823,12 @@ impl DrydockApp {
                                     .border_color(cx.theme().border)
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(avatar_icon)),
+                                    .map(|tile| match native_icon {
+                                        Some(icon_img) => {
+                                            tile.child(img(icon_img).size(px(26.0)).rounded_md())
+                                        }
+                                        None => tile.child(Icon::new(avatar_icon)),
+                                    }),
                             )
                             .child(
                                 v_flex()
@@ -2140,9 +2159,9 @@ impl DrydockApp {
                 let remove_id = app.id.clone();
                 let pin_key = format!("custom:{}", app.id);
                 let is_pinned = pinned_set.contains(pin_key.as_str());
-                let open_dir = PathBuf::from(&app.exe_path)
-                    .parent()
-                    .map(std::path::Path::to_path_buf);
+                let exe_path_buf = PathBuf::from(&app.exe_path);
+                let open_dir = exe_path_buf.parent().map(std::path::Path::to_path_buf);
+                let custom_icon = self.icon_cache.get(&exe_path_buf, &self.snapshot.file_icons);
                 custom_list = custom_list.child(
                     h_flex()
                         .w_full()
@@ -2155,26 +2174,52 @@ impl DrydockApp {
                         .items_center()
                         .gap_3()
                         .child(
-                            v_flex()
+                            h_flex()
                                 .flex_1()
+                                .gap_3()
+                                .items_center()
                                 .overflow_hidden()
-                                .gap(px(2.0))
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .size(px(34.0))
+                                        .flex_shrink_0()
+                                        .rounded_lg()
+                                        .bg(cx.theme().secondary)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
                                         .items_center()
-                                        .child(div().text_sm().font_semibold().child(app.name.clone()))
-                                        .child(Tag::secondary().xsmall().child(app.category.clone()))
-                                        .when(is_pinned, |el| {
-                                            el.child(Tag::warning().xsmall().outline().child("置顶"))
+                                        .justify_center()
+                                        .map(|tile| match custom_icon {
+                                            Some(icon_img) => {
+                                                tile.child(img(icon_img).size(px(22.0)).rounded_sm())
+                                            }
+                                            None => tile.child(Icon::new(IconName::SquareTerminal).small()),
                                         }),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(app.exe_path.clone()),
+                                    v_flex()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .gap(px(2.0))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    div().text_sm().font_semibold().child(app.name.clone()),
+                                                )
+                                                .child(Tag::secondary().xsmall().child(app.category.clone()))
+                                                .when(is_pinned, |el| {
+                                                    el.child(Tag::warning().xsmall().outline().child("置顶"))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(app.exe_path.clone()),
+                                        ),
                                 ),
                         )
                         .child(
@@ -2285,6 +2330,7 @@ impl DrydockApp {
                 let sm_pin_id = sm.id.clone();
                 let sm_hide_id = sm.id.clone();
                 let sm_dir = sm.shortcut_path.parent().map(std::path::Path::to_path_buf);
+                let sm_icon = self.icon_cache.get(&sm.shortcut_path, &self.snapshot.file_icons);
 
                 sm_rows = sm_rows.child(
                     h_flex()
@@ -2299,29 +2345,57 @@ impl DrydockApp {
                         .items_center()
                         .gap_3()
                         .child(
-                            v_flex()
+                            h_flex()
                                 .flex_1()
+                                .gap_3()
+                                .items_center()
                                 .overflow_hidden()
-                                .gap(px(2.0))
                                 .child(
                                     h_flex()
-                                        .gap_2()
+                                        .size(px(34.0))
+                                        .flex_shrink_0()
+                                        .rounded_lg()
+                                        .bg(cx.theme().secondary)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
                                         .items_center()
-                                        .child(div().text_sm().font_semibold().child(sm.name.clone()))
-                                        .child(Tag::secondary().xsmall().child(sm.folder_category.clone()))
-                                        .when(is_pinned, |el| {
-                                            el.child(Tag::warning().xsmall().outline().child("置顶"))
-                                        })
-                                        .when(is_hidden, |el| {
-                                            el.child(Tag::danger().xsmall().outline().child("已屏蔽"))
+                                        .justify_center()
+                                        .map(|tile| match sm_icon {
+                                            Some(icon_img) => {
+                                                tile.child(img(icon_img).size(px(22.0)).rounded_sm())
+                                            }
+                                            None => tile.child(Icon::new(IconName::Folder).small()),
                                         }),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(sm.shortcut_path.display().to_string()),
+                                    v_flex()
+                                        .flex_1()
+                                        .overflow_hidden()
+                                        .gap(px(2.0))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(div().text_sm().font_semibold().child(sm.name.clone()))
+                                                .child(
+                                                    Tag::secondary()
+                                                        .xsmall()
+                                                        .child(sm.folder_category.clone()),
+                                                )
+                                                .when(is_pinned, |el| {
+                                                    el.child(Tag::warning().xsmall().outline().child("置顶"))
+                                                })
+                                                .when(is_hidden, |el| {
+                                                    el.child(Tag::danger().xsmall().outline().child("已屏蔽"))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(sm.shortcut_path.display().to_string()),
+                                        ),
                                 ),
                         )
                         .child(

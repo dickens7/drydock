@@ -6,6 +6,7 @@ pub mod dialogs;
 pub mod elevation;
 pub mod env_detect;
 pub mod error;
+pub mod file_icon;
 pub mod fs_retry;
 pub mod held_file;
 pub mod self_update;
@@ -21,6 +22,7 @@ pub use elevation::{
     BatchExecutionReport, ElevatedBatchPlan, ElevatedStep, ElevatedStepKind, StepOutcome, run_elevated_batch,
 };
 pub use error::WinError;
+pub use file_icon::{extract_file_icon_png, extract_file_icons_batch};
 pub use fs_retry::rename_with_retry;
 pub use held_file::HeldFile;
 pub use self_update::{apply_self_update, cleanup_old_binaries};

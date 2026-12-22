@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use drydock_core::{Engine, QuickLaunchItem, QuickLaunchKind, build_quick_launch_items, search_quick_launch};
@@ -20,7 +22,7 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::apply_theme_preference;
-use crate::format::{load_brand_icon, open_folder_in_file_manager};
+use crate::format::{UiIconCache, load_brand_icon, open_folder_in_file_manager};
 
 const MAX_QUICK_RESULTS: usize = 30;
 
@@ -35,6 +37,8 @@ pub struct QuickLauncherView {
     engine: Arc<Engine>,
     tokio: TokioHandle,
     callback_tx: UnboundedSender<QuickLauncherCallback>,
+    icon_cache: Arc<UiIconCache>,
+    file_icons: Arc<BTreeMap<PathBuf, Arc<Vec<u8>>>>,
     brand_icon: Arc<Image>,
     input: Entity<InputState>,
     scroll_handle: ScrollHandle,
@@ -51,6 +55,7 @@ impl QuickLauncherView {
         engine: Arc<Engine>,
         tokio: TokioHandle,
         callback_tx: UnboundedSender<QuickLauncherCallback>,
+        icon_cache: Arc<UiIconCache>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -63,6 +68,7 @@ impl QuickLauncherView {
         let fh = input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
 
+        let file_icons = Arc::clone(&snap.file_icons);
         let all_items = build_quick_launch_items(&snap, engine.layout());
         let filtered = search_quick_launch(&all_items, "", MAX_QUICK_RESULTS)
             .into_iter()
@@ -86,6 +92,36 @@ impl QuickLauncherView {
             _ => {}
         });
 
+        // Subscribe to background engine snapshots so newly warmed icons or scanned Start Menu
+        // entries appear live even if `Alt+Space` was opened right after cold start.
+        let mut snap_rx = engine.subscribe();
+        let eng_sub = Arc::clone(&engine);
+        cx.spawn(async move |this, cx| {
+            while snap_rx.changed().await.is_ok() {
+                let next_snap = snap_rx.borrow().clone();
+                let next_items = build_quick_launch_items(&next_snap, eng_sub.layout());
+                if this
+                    .update(cx, |view, cx| {
+                        let q = view.input.read(cx).value().to_string();
+                        view.file_icons = Arc::clone(&next_snap.file_icons);
+                        view.all_items = next_items;
+                        view.filtered = search_quick_launch(&view.all_items, &q, MAX_QUICK_RESULTS)
+                            .into_iter()
+                            .map(|(item, _)| item)
+                            .collect();
+                        if !view.filtered.is_empty() && view.selected_index >= view.filtered.len() {
+                            view.selected_index = view.filtered.len() - 1;
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         // Only auto-dismiss on blur AFTER the popup has actually been active at least once,
         // preventing premature close races during initial Win32 foreground activation.
         let initially_active = window.is_window_active();
@@ -101,6 +137,8 @@ impl QuickLauncherView {
             engine,
             tokio,
             callback_tx,
+            icon_cache,
+            file_icons,
             brand_icon: load_brand_icon(),
             input,
             scroll_handle: ScrollHandle::default(),
@@ -248,6 +286,11 @@ impl Render for QuickLauncherView {
                     _ => "启动",
                 };
 
+                let native_icon = item
+                    .icon_path
+                    .as_deref()
+                    .and_then(|p| self.icon_cache.get(p, &self.file_icons));
+
                 results_container = results_container.child(
                     h_flex()
                         .id(SharedString::from(format!("ql-row-{idx}")))
@@ -288,7 +331,12 @@ impl Render for QuickLauncherView {
                                         .border_color(cx.theme().border)
                                         .items_center()
                                         .justify_center()
-                                        .child(Icon::new(icon_name).small()),
+                                        .map(|tile| match native_icon {
+                                            Some(icon_img) => {
+                                                tile.child(img(icon_img).size(px(22.0)).rounded_sm())
+                                            }
+                                            None => tile.child(Icon::new(icon_name).small()),
+                                        }),
                                 )
                                 .child(
                                     v_flex()

@@ -1,4 +1,6 @@
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use drydock_core::TaskPhase;
 use drydock_manifest::{AppKind, ArtifactFormat, SourceKind};
@@ -10,6 +12,50 @@ pub const TRAY_ICON_RGBA_32: &[u8] = include_bytes!("../../../assets/drydock-32.
 
 pub fn load_brand_icon() -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_ICON_PNG.to_vec()))
+}
+
+/// Shared UI-side cache mapping file paths to stable [`gpui_kit::Image`] handles so GPUI
+/// reuses decoded GPU textures across frames and across Quick Launcher (`Alt+Space`) open/close cycles.
+#[derive(Default)]
+pub struct UiIconCache {
+    entries: Mutex<HashMap<PathBuf, (usize, Arc<Image>)>>,
+}
+
+impl UiIconCache {
+    pub fn get(&self, path: &Path, raw_icons: &BTreeMap<PathBuf, Arc<Vec<u8>>>) -> Option<Arc<Image>> {
+        let bytes_arc = raw_icons.get(path)?;
+        let ptr_key = Arc::as_ptr(bytes_arc) as usize;
+
+        if let Ok(guard) = self.entries.lock()
+            && let Some((cached_ptr, img)) = guard.get(path)
+            && *cached_ptr == ptr_key
+        {
+            return Some(Arc::clone(img));
+        }
+
+        let fmt = detect_image_format(bytes_arc);
+        let img = Arc::new(Image::from_bytes(fmt, (**bytes_arc).clone()));
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(path.to_path_buf(), (ptr_key, Arc::clone(&img)));
+        }
+        Some(img)
+    }
+}
+
+fn detect_image_format(bytes: &[u8]) -> ImageFormat {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ImageFormat::Png
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        ImageFormat::Ico
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ImageFormat::Jpeg
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ImageFormat::Webp
+    } else if bytes.starts_with(b"BM") {
+        ImageFormat::Bmp
+    } else {
+        ImageFormat::Png
+    }
 }
 
 pub fn extract_window_hwnd(window: &Window) -> isize {

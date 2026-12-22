@@ -32,7 +32,7 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::app::DrydockApp;
-use crate::format::{TRAY_ICON_RGBA_32, extract_window_hwnd};
+use crate::format::{TRAY_ICON_RGBA_32, UiIconCache, extract_window_hwnd};
 use crate::quick_launcher::{QuickLauncherCallback, QuickLauncherView};
 
 #[derive(Parser, Debug)]
@@ -163,6 +163,7 @@ fn main() {
             cx,
         )));
 
+        let icon_cache = Arc::new(UiIconCache::default());
         let quitting = Arc::new(AtomicBool::new(false));
         let main_hwnd = Arc::new(AtomicIsize::new(0));
         let main_entity: Arc<Mutex<Option<Entity<DrydockApp>>>> = Arc::new(Mutex::new(None));
@@ -176,6 +177,7 @@ fn main() {
         let desk_open = Arc::clone(&desktop);
         let desk_tx_open = desktop_tx.clone();
         let ql_cb_tx_open = ql_cb_tx.clone();
+        let icons_open = Arc::clone(&icon_cache);
         let quitting_close = Arc::clone(&quitting);
         let main_hwnd_open = Arc::clone(&main_hwnd);
         let main_entity_open = Arc::clone(&main_entity);
@@ -215,6 +217,7 @@ fn main() {
                     desk_open,
                     desk_tx_open,
                     ql_cb_tx_open,
+                    icons_open,
                     packager_enabled,
                     window,
                     cx,
@@ -231,6 +234,7 @@ fn main() {
         let eng_ev = Arc::clone(&engine);
         let tk_ev = tokio_handle.clone();
         let desk_ev = Arc::clone(&desktop);
+        let icons_ev = Arc::clone(&icon_cache);
         let quitting_ev = Arc::clone(&quitting);
         let hwnd_ev = Arc::clone(&main_hwnd);
         let main_win_ev = Arc::clone(&main_window_handle);
@@ -266,9 +270,10 @@ fn main() {
                         let eng_ql = Arc::clone(&eng_ev);
                         let tk_ql = tk_ev.clone();
                         let cb_ql = ql_cb_tx_ev.clone();
+                        let ic_ql = Arc::clone(&icons_ev);
                         let ql_slot = Arc::clone(&ql_win_ev);
                         cx.update(|cx| {
-                            open_quick_launcher_window(eng_ql, tk_ql, cb_ql, ql_slot, cx);
+                            open_quick_launcher_window(eng_ql, tk_ql, cb_ql, ic_ql, ql_slot, cx);
                         });
                     }
                     DesktopEvent::RefreshCatalog => {
@@ -328,6 +333,7 @@ fn open_quick_launcher_window(
     engine: Arc<Engine>,
     tokio: TokioHandle,
     callback_tx: tokio::sync::mpsc::UnboundedSender<QuickLauncherCallback>,
+    icon_cache: Arc<UiIconCache>,
     ql_slot: Arc<Mutex<Option<AnyWindowHandle>>>,
     cx: &mut App,
 ) {
@@ -365,7 +371,7 @@ fn open_quick_launcher_window(
         let hwnd = extract_window_hwnd(window);
         show_and_focus_hwnd(hwnd);
         window.activate_window();
-        cx.new(|cx| QuickLauncherView::new(engine, tokio, callback_tx, window, cx))
+        cx.new(|cx| QuickLauncherView::new(engine, tokio, callback_tx, icon_cache, window, cx))
     })
     .detach_and_log_err(cx);
 }

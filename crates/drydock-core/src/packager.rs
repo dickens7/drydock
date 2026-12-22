@@ -112,6 +112,14 @@ pub fn pack_portable(opts: &PortablePackOptions) -> Result<PathBuf, CoreError> {
             .map_err(|e| CoreError::io_path("复制应用包", &dest_artifact, e))?;
     }
 
+    let icon_out = opts.out_dir.join("icon.png");
+    if format == ArtifactFormat::RawExe
+        && !icon_out.is_file()
+        && let Some(png_bytes) = drydock_win::extract_file_icon_png(&dest_artifact)
+    {
+        let _ = fs::write(&icon_out, png_bytes);
+    }
+
     let size = fs::metadata(&dest_artifact)
         .map_err(|e| CoreError::io_path("读取文件大小", &dest_artifact, e))?
         .len();
@@ -514,7 +522,16 @@ pub fn build_catalog(
                 .ok_or_else(|| CoreError::InstallFailed("应用目录缺少名称".into()))?
                 .to_string_lossy();
             let rel_manifest = format!("apps/{folder_name}/manifest.json");
-            let icon = if dir.join("icon.png").is_file() {
+            let icon_file = dir.join("icon.png");
+            if !icon_file.is_file()
+                && let AppManifest::Portable(p) = &parsed
+                && let Some(rel) = p.releases.first()
+                && rel.artifact.format == ArtifactFormat::RawExe
+                && let Some(png_bytes) = drydock_win::extract_file_icon_png(&dir.join(&rel.artifact.url))
+            {
+                let _ = fs::write(&icon_file, png_bytes);
+            }
+            let icon = if icon_file.is_file() {
                 Some(format!("apps/{folder_name}/icon.png"))
             } else {
                 None

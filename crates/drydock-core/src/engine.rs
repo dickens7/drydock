@@ -4,12 +4,14 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
 use drydock_manifest::{
-    AppManifest, Catalog, CatalogAppSummary, CustomLocalApp, DrydockConfig, ExternalUnityEditor,
-    LaunchRecord, LocalState, MAX_MANIFEST_BYTES, SourceConfig, UiConfig, UnityProjectConfig,
-    sanitize_user_path,
+    AppManifest, ArtifactFormat, Catalog, CatalogAppSummary, CustomLocalApp, DrydockConfig,
+    ExternalUnityEditor, InstalledEntry, LaunchRecord, LocalState, MAX_MANIFEST_BYTES, SourceConfig,
+    SourceKind, UiConfig, UnityProjectConfig, sanitize_user_path, validate_rel_path,
 };
 use drydock_transport::{CancelFlag, SourceHealth, SourceManager, SourceStatus, Transport};
-use drydock_win::{RecentAppMenuItem, StartMenuApp, open_shell_target, scan_start_menu_apps};
+use drydock_win::{
+    RecentAppMenuItem, StartMenuApp, extract_file_icons_batch, open_shell_target, scan_start_menu_apps,
+};
 use semver::Version;
 use tokio::sync::{RwLock, watch};
 
@@ -30,6 +32,8 @@ use crate::unity_projects::{
 use crate::updater::{
     EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable, check_for_launcher_update, download_and_apply_update,
 };
+
+const MAX_CATALOG_ICON_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CatalogAppEntry {
@@ -81,6 +85,10 @@ pub struct EngineSnapshot {
     pub hub_unity_editors: Vec<ResolvedUnityEditor>,
     /// Cached `m_EditorVersion` parsed from `<project>/ProjectSettings/ProjectVersion.txt`, keyed by project ID.
     pub unity_project_versions: BTreeMap<String, String>,
+    /// Local icon file or local `.exe` target path per catalog `app_id` (for Store & uninstalled Quick Launch items).
+    pub catalog_icon_paths: BTreeMap<String, PathBuf>,
+    /// Pre-warmed image bytes (PNG/ICO) keyed by `.exe`, `.lnk`, or cached icon file path.
+    pub file_icons: Arc<BTreeMap<PathBuf, Arc<Vec<u8>>>>,
     pub tasks: Vec<TaskInfo>,
     pub update_available: Option<UpdateAvailable>,
     pub last_notice: Option<String>,
@@ -97,6 +105,25 @@ impl EngineSnapshot {
             }
         }
         self.unity_project_versions.get(&proj.id).cloned()
+    }
+
+    /// Returns the cached catalog icon path (or local repo `.exe` path) for `app_id`, if any.
+    pub fn catalog_icon_path(&self, app_id: &str) -> Option<PathBuf> {
+        self.catalog_icon_paths.get(app_id).cloned()
+    }
+
+    /// Returns the best icon source path for an installed app (its installed `.exe` entrypoint
+    /// when present, falling back to any cached catalog icon).
+    pub fn installed_app_icon_path(
+        &self,
+        layout: &PathLayout,
+        app_id: &str,
+        inst: &InstalledEntry,
+    ) -> Option<PathBuf> {
+        if let Some(rel) = &inst.entrypoint_rel {
+            return Some(layout.resolve_stored_path(&inst.install_dir).join(rel));
+        }
+        self.catalog_icon_path(app_id)
     }
 }
 
@@ -120,6 +147,9 @@ pub struct Engine {
     start_menu_apps: RwLock<Vec<StartMenuApp>>,
     hub_unity_editors: RwLock<Vec<ResolvedUnityEditor>>,
     unity_project_versions: RwLock<BTreeMap<String, String>>,
+    catalog_icon_paths: RwLock<BTreeMap<String, PathBuf>>,
+    file_icons: RwLock<BTreeMap<PathBuf, Arc<Vec<u8>>>>,
+    tried_icon_paths: StdMutex<BTreeSet<PathBuf>>,
     tasks: StdMutex<Vec<TaskInfo>>,
     cancellations: RwLock<BTreeMap<String, CancelFlag>>,
     update_available: RwLock<Option<UpdateAvailable>>,
@@ -139,7 +169,8 @@ impl Engine {
         let statuses = source_mgr.statuses();
         let download_pool = DownloadPool::new(config.downloads.max_concurrent);
 
-        let (cached_catalog, cached_apps, cached_manifests) = load_cached_catalog(&layout);
+        let (cached_catalog, cached_apps, cached_manifests, cached_icon_paths, cached_icons) =
+            load_cached_catalog(&layout);
 
         let initial_snapshot = EngineSnapshot {
             config: config.clone(),
@@ -151,11 +182,14 @@ impl Engine {
             start_menu_apps: Vec::new(),
             hub_unity_editors: Vec::new(),
             unity_project_versions: BTreeMap::new(),
+            catalog_icon_paths: cached_icon_paths.clone(),
+            file_icons: Arc::new(cached_icons.clone()),
             tasks: Vec::new(),
             update_available: None,
             last_notice: None,
         };
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+        let tried_init: BTreeSet<PathBuf> = cached_icons.keys().cloned().collect();
 
         Ok(Arc::new(Self {
             layout,
@@ -168,6 +202,9 @@ impl Engine {
             start_menu_apps: RwLock::new(Vec::new()),
             hub_unity_editors: RwLock::new(Vec::new()),
             unity_project_versions: RwLock::new(BTreeMap::new()),
+            catalog_icon_paths: RwLock::new(cached_icon_paths),
+            file_icons: RwLock::new(cached_icons),
+            tried_icon_paths: StdMutex::new(tried_init),
             tasks: StdMutex::new(Vec::new()),
             cancellations: RwLock::new(BTreeMap::new()),
             update_available: RwLock::new(None),
@@ -193,6 +230,7 @@ impl Engine {
 
     async fn publish_snapshot(&self) {
         let tasks = self.tasks.lock().map(|g| g.clone()).unwrap_or_default();
+        let icons = Arc::new(self.file_icons.read().await.clone());
         let snap = EngineSnapshot {
             config: self.config.read().await.clone(),
             state: self.state.read().await.clone(),
@@ -203,6 +241,8 @@ impl Engine {
             start_menu_apps: self.start_menu_apps.read().await.clone(),
             hub_unity_editors: self.hub_unity_editors.read().await.clone(),
             unity_project_versions: self.unity_project_versions.read().await.clone(),
+            catalog_icon_paths: self.catalog_icon_paths.read().await.clone(),
+            file_icons: icons,
             tasks,
             update_available: self.update_available.read().await.clone(),
             last_notice: self.last_notice.read().await.clone(),
@@ -234,6 +274,7 @@ impl Engine {
         *self.hub_unity_editors.write().await = discovered;
         *self.unity_project_versions.write().await = proj_versions;
         self.publish_snapshot().await;
+        self.refresh_file_icons().await;
     }
 
     async fn refresh_unity_project_versions(&self) {
@@ -266,6 +307,104 @@ impl Engine {
             .unwrap_or_default();
         *self.start_menu_apps.write().await = scanned;
         self.publish_snapshot().await;
+        self.refresh_file_icons().await;
+    }
+
+    /// Extracts native Windows `.exe` / `.lnk` icons (and reads cached catalog icon files)
+    /// asynchronously in the background for all known targets not yet loaded.
+    pub async fn refresh_file_icons(&self) {
+        let candidates = self.collect_icon_candidates().await;
+        let pending: Vec<PathBuf> = {
+            let Ok(mut tried) = self.tried_icon_paths.lock() else {
+                return;
+            };
+            candidates
+                .into_iter()
+                .filter(|p| !p.as_os_str().is_empty() && tried.insert(p.clone()))
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+
+        let mut direct_images = Vec::new();
+        let mut shell_targets = Vec::new();
+        for path in pending {
+            if is_direct_image_ext(&path) {
+                direct_images.push(path);
+            } else {
+                shell_targets.push(path);
+            }
+        }
+
+        let mut newly_loaded: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        if !direct_images.is_empty() {
+            let read_imgs = tokio::task::spawn_blocking(move || {
+                direct_images
+                    .into_iter()
+                    .filter_map(|p| {
+                        let meta = std::fs::metadata(&p).ok()?;
+                        if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_CATALOG_ICON_BYTES as u64 {
+                            let bytes = std::fs::read(&p).ok()?;
+                            Some((p, bytes))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            newly_loaded.extend(read_imgs);
+        }
+
+        if !shell_targets.is_empty() {
+            for (path, png_opt) in extract_file_icons_batch(shell_targets).await {
+                if let Some(bytes) = png_opt
+                    && !bytes.is_empty()
+                {
+                    newly_loaded.push((path, bytes));
+                }
+            }
+        }
+
+        if !newly_loaded.is_empty() {
+            {
+                let mut icons = self.file_icons.write().await;
+                for (path, bytes) in newly_loaded {
+                    icons.insert(path, Arc::new(bytes));
+                }
+            }
+            self.publish_snapshot().await;
+        }
+    }
+
+    async fn collect_icon_candidates(&self) -> Vec<PathBuf> {
+        let cfg = self.config.read().await;
+        let state = self.state.read().await;
+        let hub = self.hub_unity_editors.read().await;
+        let sm = self.start_menu_apps.read().await;
+        let cat_icons = self.catalog_icon_paths.read().await;
+
+        let mut out = Vec::new();
+        for inst in state.installed.values() {
+            if let Some(rel) = &inst.entrypoint_rel {
+                out.push(self.layout.resolve_stored_path(&inst.install_dir).join(rel));
+            }
+        }
+        for p in cat_icons.values() {
+            out.push(p.clone());
+        }
+        for custom in &cfg.custom_apps {
+            out.push(PathBuf::from(&custom.exe_path));
+        }
+        for item in sm.iter() {
+            out.push(item.shortcut_path.clone());
+        }
+        for ed in collect_all_local_unity_editors(&cfg, &state, &self.layout, &hub) {
+            out.push(ed.exe_path);
+        }
+        out
     }
 
     /// Probes all configured sources (without auto-popping SMB dialogs) and merges
@@ -276,14 +415,18 @@ impl Engine {
         if connected.is_empty() {
             self.record_offline_notice(&statuses).await;
             self.publish_snapshot().await;
+            self.refresh_file_icons().await;
             return Ok(());
         }
 
         let cache_dir = self.layout.manifests_cache_dir();
+        let icons_cache_dir = cache_dir.join("icons");
+        let _ = std::fs::create_dir_all(&icons_cache_dir);
         let mut primary_catalog: Option<Catalog> = None;
         let mut merged_apps: Vec<CatalogAppEntry> = Vec::new();
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
         let mut loaded_manifests: BTreeMap<String, AppManifest> = BTreeMap::new();
+        let mut loaded_icon_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut checked_update = false;
 
         for (src_cfg, transport) in &connected {
@@ -311,14 +454,15 @@ impl Engine {
             };
 
             Self::merge_source_apps(
+                src_cfg,
                 transport,
                 &cat,
-                &src_cfg.id,
                 &source_label,
                 &cache_dir,
                 &mut seen_ids,
                 &mut merged_apps,
                 &mut loaded_manifests,
+                &mut loaded_icon_paths,
             )
             .await;
         }
@@ -326,35 +470,71 @@ impl Engine {
         *self.catalog.write().await = primary_catalog;
         *self.catalog_apps.write().await = merged_apps;
         *self.manifests.write().await = loaded_manifests;
+        *self.catalog_icon_paths.write().await = loaded_icon_paths;
         *self.last_notice.write().await = None;
         self.publish_snapshot().await;
+        self.refresh_file_icons().await;
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn merge_source_apps(
+        src_cfg: &SourceConfig,
         transport: &Arc<dyn Transport>,
         catalog: &Catalog,
-        source_id: &str,
         source_name: &str,
         cache_dir: &Path,
         seen_ids: &mut BTreeSet<String>,
         merged_apps: &mut Vec<CatalogAppEntry>,
         loaded_manifests: &mut BTreeMap<String, AppManifest>,
+        loaded_icon_paths: &mut BTreeMap<String, PathBuf>,
     ) {
+        let icons_dir = cache_dir.join("icons");
         for summary in &catalog.apps {
             if !seen_ids.insert(summary.id.clone()) {
                 continue;
             }
+            let mut parsed_opt: Option<AppManifest> = None;
             if let Ok(bytes) = transport.read_bytes(&summary.manifest, MAX_MANIFEST_BYTES).await
                 && let Ok(parsed) = AppManifest::from_json_bytes(&bytes)
             {
                 let _ = std::fs::write(cache_dir.join(format!("{}.json", summary.id)), &bytes);
-                loaded_manifests.insert(summary.id.clone(), parsed);
+                loaded_manifests.insert(summary.id.clone(), parsed.clone());
+                parsed_opt = Some(parsed);
             }
+
+            if let Some(icon_rel) = &summary.icon
+                && validate_rel_path(icon_rel).is_ok()
+            {
+                let ext = icon_extension_or_png(icon_rel);
+                let cached_icon = icons_dir.join(format!("{}.{ext}", summary.id));
+                if !cached_icon.is_file()
+                    && let Ok(icon_bytes) = transport.read_bytes(icon_rel, MAX_CATALOG_ICON_BYTES).await
+                    && !icon_bytes.is_empty()
+                {
+                    let _ = std::fs::write(&cached_icon, &icon_bytes);
+                }
+                if cached_icon.is_file() {
+                    loaded_icon_paths.insert(summary.id.clone(), cached_icon);
+                }
+            } else if matches!(src_cfg.kind, SourceKind::Local | SourceKind::Smb)
+                && let Some(AppManifest::Portable(p)) = &parsed_opt
+                && let Some(rel) = p.releases.first()
+                && rel.artifact.format == ArtifactFormat::RawExe
+                && validate_rel_path(&rel.artifact.url).is_ok()
+            {
+                let manifest_parent = Path::new(&summary.manifest)
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""));
+                let direct_exe = Path::new(&src_cfg.url)
+                    .join(manifest_parent)
+                    .join(&rel.artifact.url);
+                loaded_icon_paths.insert(summary.id.clone(), direct_exe);
+            }
+
             merged_apps.push(CatalogAppEntry {
                 summary: summary.clone(),
-                source_id: source_id.to_owned(),
+                source_id: src_cfg.id.clone(),
                 source_name: source_name.to_owned(),
             });
         }
@@ -475,7 +655,9 @@ impl Engine {
         } else {
             cfg.custom_apps.push(app);
         }
-        self.update_config(cfg).await
+        self.update_config(cfg).await?;
+        self.refresh_file_icons().await;
+        Ok(())
     }
 
     pub async fn remove_custom_app(&self, app_id: &str) -> Result<(), CoreError> {
@@ -689,12 +871,19 @@ impl Engine {
     ) -> Result<(), CoreError> {
         match result {
             Ok(entry) => {
+                if let Some(rel) = &entry.entrypoint_rel {
+                    let exe_path = self.layout.resolve_stored_path(&entry.install_dir).join(rel);
+                    if let Ok(mut tried) = self.tried_icon_paths.lock() {
+                        tried.remove(&exe_path);
+                    }
+                }
                 {
                     let mut state = self.state.write().await;
                     state.installed.insert(app_id.to_owned(), entry);
                     save_state(&self.layout, &state)?;
                 }
                 self.finish_task(task_id, TaskPhase::Completed, None).await;
+                self.refresh_file_icons().await;
                 Ok(())
             }
             Err(err) => {
@@ -951,7 +1140,9 @@ impl Engine {
             cfg.external_unity_editors
                 .push(ExternalUnityEditor { version, exe_path });
         }
-        self.update_config(cfg).await
+        self.update_config(cfg).await?;
+        self.refresh_file_icons().await;
+        Ok(())
     }
 
     pub async fn remove_external_unity_editor(&self, version: &str) -> Result<(), CoreError> {
@@ -1026,6 +1217,7 @@ impl Engine {
         relocate_installed_app(app_id, &clean, &mut state, &self.layout)?;
         drop(state);
         self.publish_snapshot().await;
+        self.refresh_file_icons().await;
         Ok(())
     }
 
@@ -1085,7 +1277,7 @@ impl Engine {
 
 /// Builds the unified searchable Quick Launcher item list (Unity projects, Drydock installed apps,
 /// custom local `.exe` apps, non-hidden Windows Start Menu shortcuts, and uninstalled catalog apps)
-/// with Pinyin keys and pin status.
+/// with Pinyin keys, pin status, and native icon source paths.
 pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) -> Vec<QuickLaunchItem> {
     let pinned_set: BTreeSet<&str> = snapshot
         .config
@@ -1101,7 +1293,7 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
         .collect();
 
     let mut items = Vec::new();
-    append_unity_project_quick_items(snapshot, &pinned_set, &mut items);
+    append_unity_project_quick_items(snapshot, layout, &pinned_set, &mut items);
     append_drydock_quick_items(snapshot, layout, &pinned_set, &mut items);
     append_custom_and_start_menu_items(snapshot, &pinned_set, &hidden_sm, &mut items);
     items
@@ -1109,15 +1301,29 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
 
 fn append_unity_project_quick_items(
     snapshot: &EngineSnapshot,
+    layout: &PathLayout,
     pinned_set: &BTreeSet<&str>,
     items: &mut Vec<QuickLaunchItem>,
 ) {
+    let editors = collect_all_local_unity_editors(
+        &snapshot.config,
+        &snapshot.state,
+        layout,
+        &snapshot.hub_unity_editors,
+    );
+    let fallback_unity_icon = editors.first().map(|e| e.exe_path.clone());
+
     for proj in &snapshot.config.unity_projects {
         let key = format!("unityproj:{}", proj.id);
         let hist = snapshot.state.launch_history.get(&key);
         let ver = snapshot
             .effective_unity_project_version(proj)
             .unwrap_or_else(|| "未知版本".to_owned());
+        let icon_path = editors
+            .iter()
+            .find(|e| e.version == ver)
+            .map(|e| e.exe_path.clone())
+            .or_else(|| fallback_unity_icon.clone());
         let source_label = format!("Unity {ver}");
         let subtitle = if proj.notes.trim().is_empty() {
             format!("Unity {ver} · {}", proj.path)
@@ -1141,6 +1347,7 @@ fn append_unity_project_quick_items(
             launch_count: hist.map_or(0, |h| h.launch_count),
             last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
             open_dir_path: Some(PathBuf::from(&proj.path)),
+            icon_path,
             search_keys: PinyinKeys::build(&proj.name, &extras),
         });
     }
@@ -1161,18 +1368,21 @@ fn append_drydock_quick_items(
         let hist = snapshot.state.launch_history.get(&key);
         let installed = snapshot.state.installed.get(&app.id);
 
-        let (kind, subtitle, open_dir_path) = if let Some(inst) = installed {
+        let (kind, subtitle, open_dir_path, icon_path) = if let Some(inst) = installed {
             let dir = layout.resolve_stored_path(&inst.install_dir);
+            let icon = snapshot.installed_app_icon_path(layout, &app.id, inst);
             (
                 QuickLaunchKind::DrydockInstalled,
                 format!("已安装 v{} · {}", inst.version, dir.display()),
                 Some(dir),
+                icon,
             )
         } else {
             (
                 QuickLaunchKind::DrydockCatalog,
                 format!("未安装 v{} · 来自 {}", app.latest_version, entry.source_name),
                 None,
+                snapshot.catalog_icon_path(&app.id),
             )
         };
 
@@ -1194,6 +1404,7 @@ fn append_drydock_quick_items(
             launch_count: hist.map_or(0, |h| h.launch_count),
             last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
             open_dir_path,
+            icon_path,
             search_keys: PinyinKeys::build(&app.name, &extras),
         });
     }
@@ -1205,6 +1416,7 @@ fn append_drydock_quick_items(
         let key = format!("drydock:{id}");
         let hist = snapshot.state.launch_history.get(&key);
         let dir = layout.resolve_stored_path(&inst.install_dir);
+        let icon_path = snapshot.installed_app_icon_path(layout, id, inst);
         let name = snapshot
             .manifests
             .get(id)
@@ -1224,6 +1436,7 @@ fn append_drydock_quick_items(
             launch_count: hist.map_or(0, |h| h.launch_count),
             last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
             open_dir_path: Some(dir),
+            icon_path,
             search_keys: PinyinKeys::build(&name, &extras),
         });
     }
@@ -1257,6 +1470,7 @@ fn append_custom_and_start_menu_items(
             launch_count: hist.map_or(0, |h| h.launch_count),
             last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
             open_dir_path: open_dir,
+            icon_path: Some(exe_path),
             search_keys: PinyinKeys::build(&custom.name, &extras),
         });
     }
@@ -1281,6 +1495,7 @@ fn append_custom_and_start_menu_items(
             launch_count: hist.map_or(0, |h| h.launch_count),
             last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
             open_dir_path: open_dir,
+            icon_path: Some(sm.shortcut_path.clone()),
             search_keys: PinyinKeys::build(&sm.name, &extras),
         });
     }
@@ -1314,26 +1529,66 @@ pub fn build_recent_menu_items(snapshot: &EngineSnapshot, layout: &PathLayout) -
         .collect()
 }
 
-fn load_cached_catalog(
-    layout: &PathLayout,
-) -> (
+fn is_direct_image_ext(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "ico" | "jpg" | "jpeg" | "webp" | "bmp"
+        )
+    })
+}
+
+fn icon_extension_or_png(rel_path: &str) -> &'static str {
+    match Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ico") => "ico",
+        Some("jpg" | "jpeg") => "jpg",
+        Some("webp") => "webp",
+        Some("bmp") => "bmp",
+        _ => "png",
+    }
+}
+
+type CachedCatalogLoad = (
     Option<Catalog>,
     Vec<CatalogAppEntry>,
     BTreeMap<String, AppManifest>,
-) {
+    BTreeMap<String, PathBuf>,
+    BTreeMap<PathBuf, Arc<Vec<u8>>>,
+);
+
+fn load_cached_catalog(layout: &PathLayout) -> CachedCatalogLoad {
     let cache_dir = layout.manifests_cache_dir();
+    let icons_dir = cache_dir.join("icons");
     let catalog = std::fs::read(cache_dir.join("catalog.json"))
         .ok()
         .and_then(|bytes| Catalog::from_json_bytes(&bytes).ok());
 
     let mut manifests = BTreeMap::new();
     let mut entries = Vec::new();
+    let mut icon_paths = BTreeMap::new();
+    let mut icons = BTreeMap::new();
+
     if let Some(cat) = &catalog {
         for app in &cat.apps {
             if let Ok(bytes) = std::fs::read(cache_dir.join(format!("{}.json", app.id)))
                 && let Ok(parsed) = AppManifest::from_json_bytes(&bytes)
             {
                 manifests.insert(app.id.clone(), parsed);
+            }
+            if let Some(icon_rel) = &app.icon {
+                let ext = icon_extension_or_png(icon_rel);
+                let cached_icon = icons_dir.join(format!("{}.{ext}", app.id));
+                if let Ok(bytes) = std::fs::read(&cached_icon)
+                    && !bytes.is_empty()
+                {
+                    icon_paths.insert(app.id.clone(), cached_icon.clone());
+                    icons.insert(cached_icon, Arc::new(bytes));
+                }
             }
             entries.push(CatalogAppEntry {
                 summary: app.clone(),
@@ -1342,5 +1597,5 @@ fn load_cached_catalog(
             });
         }
     }
-    (catalog, entries, manifests)
+    (catalog, entries, manifests, icon_paths, icons)
 }
