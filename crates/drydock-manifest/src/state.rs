@@ -65,11 +65,20 @@ pub struct InstalledEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchRecord {
+    pub last_launched_at: DateTime<Utc>,
+    #[serde(default)]
+    pub launch_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalState {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub installed: BTreeMap<String, InstalledEntry>,
+    #[serde(default)]
+    pub launch_history: BTreeMap<String, LaunchRecord>,
 }
 
 fn default_schema_version() -> u32 {
@@ -81,6 +90,7 @@ impl Default for LocalState {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             installed: BTreeMap::new(),
+            launch_history: BTreeMap::new(),
         }
     }
 }

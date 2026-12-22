@@ -10,12 +10,13 @@ use drydock_manifest::{
     InstallerManifest, LocalState, PortableManifest, ResolvedTarget, UnityEditorManifest,
     UnityHubModuleEntry, UnityInstallSpec, resolve_manifest_ref,
 };
-use drydock_transport::{CancelFlag, DownloadProgress, ProgressCallback, Transport};
+use drydock_transport::{CancelFlag, DownloadProgress, ProgressCallback, Transport, TransportError};
 use drydock_win::elevation::{
     ElevatedBatchPlan, ElevatedStep, ElevatedStepKind, locate_helper_exe, run_elevated_batch,
 };
 use drydock_win::env_detect::{detect_command, detect_file_exists, detect_registry, detect_vswhere};
 use drydock_win::held_file::HeldFile;
+use drydock_win::rename_with_retry;
 use drydock_win::shortcut::create_shortcut;
 
 use crate::archive::{compute_file_sha256, extract_archive, verify_file_sha256};
@@ -129,7 +130,11 @@ pub async fn download_verified_artifact(
     }
 
     (ctx.on_phase)(InstallPhase::Queued);
-    let _permit = ctx.pool.acquire().await;
+    let _permit = ctx
+        .pool
+        .acquire_cancellable(ctx.cancel)
+        .await
+        .ok_or(TransportError::Cancelled)?;
 
     let part_path = cached.with_extension(format!("{ext}.part"));
     let resume_offset = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
@@ -160,6 +165,10 @@ pub async fn download_verified_artifact(
         )
         .await?;
 
+    if ctx.cancel.is_cancelled() {
+        return Err(TransportError::Cancelled.into());
+    }
+
     (ctx.on_phase)(InstallPhase::Verifying {
         item: item_label.to_owned(),
     });
@@ -168,7 +177,11 @@ pub async fn download_verified_artifact(
         return Err(err);
     }
 
-    fs::rename(&part_path, &cached)?;
+    if ctx.cancel.is_cancelled() {
+        return Err(TransportError::Cancelled.into());
+    }
+
+    rename_with_retry(&part_path, &cached).map_err(|e| CoreError::io_path("移动下载缓存", &cached, e))?;
     Ok(cached)
 }
 
@@ -186,7 +199,11 @@ pub async fn install_portable(
     let cached_file =
         download_verified_artifact(ctx, manifest_dir, &release.artifact, &manifest.name).await?;
 
-    fs::create_dir_all(target_dir)?;
+    if ctx.cancel.is_cancelled() {
+        return Err(TransportError::Cancelled.into());
+    }
+
+    fs::create_dir_all(target_dir).map_err(|e| CoreError::io_path("创建安装目录", target_dir, e))?;
 
     match release.artifact.format {
         ArtifactFormat::RawExe => {
@@ -243,11 +260,11 @@ fn install_raw_exe(
 ) -> Result<(), CoreError> {
     let dest = target_dir.join(entrypoint);
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|e| CoreError::io_path("创建安装目录", parent, e))?;
     }
 
     let staged = dest.with_extension("exe.new");
-    fs::copy(cached_exe, &staged)?;
+    fs::copy(cached_exe, &staged).map_err(|e| CoreError::io_path("复制到目标目录", &staged, e))?;
 
     #[cfg(unix)]
     {
@@ -265,7 +282,7 @@ fn install_raw_exe(
         });
     }
 
-    fs::rename(&staged, &dest).map_err(|e| {
+    rename_with_retry(&staged, &dest).map_err(|e| {
         let _ = fs::remove_file(&staged);
         CoreError::AppFileLocked {
             app_id: app_id.to_owned(),
@@ -515,7 +532,11 @@ async fn run_unity_nsis_batch(
     manifest: &UnityEditorManifest,
     nsis_steps: Vec<NsisPendingStep>,
 ) -> Result<(), CoreError> {
-    let _turn = ctx.install_queue.acquire().await;
+    let _turn = ctx
+        .install_queue
+        .acquire_cancellable(ctx.cancel)
+        .await
+        .ok_or(TransportError::Cancelled)?;
     (ctx.on_phase)(InstallPhase::RunningInstaller {
         item: format!("{} ({} 个安装包)", manifest.name, nsis_steps.len()),
     });
@@ -614,7 +635,11 @@ pub async fn install_native(
     let cached =
         download_verified_artifact(ctx, manifest_dir, &manifest.install.artifact, &manifest.name).await?;
 
-    let _turn = ctx.install_queue.acquire().await;
+    let _turn = ctx
+        .install_queue
+        .acquire_cancellable(ctx.cancel)
+        .await
+        .ok_or(TransportError::Cancelled)?;
     (ctx.on_phase)(InstallPhase::RunningInstaller {
         item: manifest.name.clone(),
     });

@@ -113,6 +113,15 @@ impl SourceManager {
             .and_then(|e| e.transport.clone())
     }
 
+    /// Returns all connected sources and their transports in priority order.
+    pub fn all_connected(&self) -> Vec<(SourceConfig, Arc<dyn Transport>)> {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.health, SourceHealth::Connected))
+            .filter_map(|e| e.transport.clone().map(|t| (e.config.clone(), t)))
+            .collect()
+    }
+
     /// Returns a specific source's transport by ID.
     pub fn transport_by_id(&self, source_id: &str) -> Option<Arc<dyn Transport>> {
         self.entries

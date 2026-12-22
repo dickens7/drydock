@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -13,6 +15,15 @@ pub enum CoreError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("{op} `{path}` 失败: {source}{hint}")]
+    IoPath {
+        op: &'static str,
+        path: String,
+        #[source]
+        source: std::io::Error,
+        hint: &'static str,
+    },
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -41,4 +52,21 @@ pub enum CoreError {
 
     #[error("update error: {0}")]
     Update(String),
+}
+
+impl CoreError {
+    pub fn io_path(op: &'static str, path: &Path, source: std::io::Error) -> Self {
+        let hint =
+            if source.kind() == std::io::ErrorKind::PermissionDenied || source.raw_os_error() == Some(5) {
+                "（目录无写入权限或被占用，请换到非 Program Files 的可写目录，或关闭占用程序后重试）"
+            } else {
+                ""
+            };
+        Self::IoPath {
+            op,
+            path: path.display().to_string(),
+            source,
+            hint,
+        }
+    }
 }

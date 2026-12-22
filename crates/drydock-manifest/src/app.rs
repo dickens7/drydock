@@ -217,6 +217,12 @@ pub struct PortableManifest {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub keep_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub create_desktop_shortcut: bool,
     #[serde(default)]

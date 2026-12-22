@@ -21,3 +21,9 @@ gpui-kit.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true

@@ -1,9 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
-use drydock_manifest::{AppManifest, Catalog, DrydockConfig, LocalState, MAX_MANIFEST_BYTES, SourceConfig};
+use chrono::Utc;
+use drydock_manifest::{
+    AppManifest, Catalog, CatalogAppSummary, CustomLocalApp, DrydockConfig, LaunchRecord, LocalState,
+    MAX_MANIFEST_BYTES, SourceConfig, UiConfig, sanitize_user_path,
+};
 use drydock_transport::{CancelFlag, SourceHealth, SourceManager, SourceStatus, Transport};
+use drydock_win::{RecentAppMenuItem, StartMenuApp, open_shell_target, scan_start_menu_apps};
 use semver::Version;
 use tokio::sync::{RwLock, watch};
 
@@ -15,10 +20,18 @@ use crate::installer::{
 use crate::paths::PathLayout;
 use crate::pool::{DownloadPool, InstallQueue};
 use crate::relocate::relocate_installed_app;
+use crate::search::{PinyinKeys, QuickLaunchItem, QuickLaunchKind};
 use crate::state_store::{load_config, load_state, save_config, save_state};
 use crate::updater::{
     EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable, check_for_launcher_update, download_and_apply_update,
 };
+
+#[derive(Debug, Clone)]
+pub struct CatalogAppEntry {
+    pub summary: CatalogAppSummary,
+    pub source_id: String,
+    pub source_name: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct TaskInfo {
@@ -31,7 +44,7 @@ pub struct TaskInfo {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskPhase {
     Queued,
     Downloading,
@@ -39,9 +52,16 @@ pub enum TaskPhase {
     Extracting,
     RunningInstaller,
     Finalizing,
+    Cancelling,
     Completed,
     Failed,
     Cancelled,
+}
+
+impl TaskPhase {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +70,9 @@ pub struct EngineSnapshot {
     pub state: LocalState,
     pub sources: Vec<SourceStatus>,
     pub catalog: Option<Catalog>,
+    pub catalog_apps: Vec<CatalogAppEntry>,
     pub manifests: BTreeMap<String, AppManifest>,
+    pub start_menu_apps: Vec<StartMenuApp>,
     pub tasks: Vec<TaskInfo>,
     pub update_available: Option<UpdateAvailable>,
     pub last_notice: Option<String>,
@@ -63,16 +85,18 @@ pub struct InstallRequest {
     pub unity_modules: Vec<String>,
 }
 
-/// High-level asynchronous engine coordinating sources, catalog, installers, state,
-/// and UI reactive snapshots.
+/// High-level asynchronous engine coordinating multi-source catalogs, installers,
+/// local/Start Menu apps, launch history, and race-free task state snapshots.
 pub struct Engine {
     layout: PathLayout,
     config: RwLock<DrydockConfig>,
     state: RwLock<LocalState>,
     sources: RwLock<SourceManager>,
     catalog: RwLock<Option<Catalog>>,
+    catalog_apps: RwLock<Vec<CatalogAppEntry>>,
     manifests: RwLock<BTreeMap<String, AppManifest>>,
-    tasks: RwLock<Vec<TaskInfo>>,
+    start_menu_apps: RwLock<Vec<StartMenuApp>>,
+    tasks: StdMutex<Vec<TaskInfo>>,
     cancellations: RwLock<BTreeMap<String, CancelFlag>>,
     update_available: RwLock<Option<UpdateAvailable>>,
     last_notice: RwLock<Option<String>>,
@@ -91,14 +115,16 @@ impl Engine {
         let statuses = source_mgr.statuses();
         let download_pool = DownloadPool::new(config.downloads.max_concurrent);
 
-        let (cached_catalog, cached_manifests) = load_cached_catalog(&layout);
+        let (cached_catalog, cached_apps, cached_manifests) = load_cached_catalog(&layout);
 
         let initial_snapshot = EngineSnapshot {
             config: config.clone(),
             state: state.clone(),
             sources: statuses,
             catalog: cached_catalog.clone(),
+            catalog_apps: cached_apps.clone(),
             manifests: cached_manifests.clone(),
+            start_menu_apps: Vec::new(),
             tasks: Vec::new(),
             update_available: None,
             last_notice: None,
@@ -111,8 +137,10 @@ impl Engine {
             state: RwLock::new(state),
             sources: RwLock::new(source_mgr),
             catalog: RwLock::new(cached_catalog),
+            catalog_apps: RwLock::new(cached_apps),
             manifests: RwLock::new(cached_manifests),
-            tasks: RwLock::new(Vec::new()),
+            start_menu_apps: RwLock::new(Vec::new()),
+            tasks: StdMutex::new(Vec::new()),
             cancellations: RwLock::new(BTreeMap::new()),
             update_available: RwLock::new(None),
             last_notice: RwLock::new(None),
@@ -136,13 +164,16 @@ impl Engine {
     }
 
     async fn publish_snapshot(&self) {
+        let tasks = self.tasks.lock().map(|g| g.clone()).unwrap_or_default();
         let snap = EngineSnapshot {
             config: self.config.read().await.clone(),
             state: self.state.read().await.clone(),
             sources: self.sources.read().await.statuses(),
             catalog: self.catalog.read().await.clone(),
+            catalog_apps: self.catalog_apps.read().await.clone(),
             manifests: self.manifests.read().await.clone(),
-            tasks: self.tasks.read().await.clone(),
+            start_menu_apps: self.start_menu_apps.read().await.clone(),
+            tasks,
             update_available: self.update_available.read().await.clone(),
             last_notice: self.last_notice.read().await.clone(),
         };
@@ -154,32 +185,111 @@ impl Engine {
         self.publish_snapshot().await;
     }
 
-    /// Probes all configured sources (without auto-popping SMB dialogs) and loads
-    /// `catalog.json` + all app manifests from the highest-priority connected source.
+    /// Scans Windows Start Menu `.lnk` shortcuts in a blocking task when enabled.
+    pub async fn refresh_start_menu_index(&self) {
+        let enabled = self.config.read().await.ui.index_start_menu;
+        if !enabled {
+            self.start_menu_apps.write().await.clear();
+            self.publish_snapshot().await;
+            return;
+        }
+        let scanned = tokio::task::spawn_blocking(scan_start_menu_apps)
+            .await
+            .unwrap_or_default();
+        *self.start_menu_apps.write().await = scanned;
+        self.publish_snapshot().await;
+    }
+
+    /// Probes all configured sources (without auto-popping SMB dialogs) and merges
+    /// `catalog.json` + all app manifests across every connected source in priority order.
     pub async fn refresh_catalog(&self) -> Result<(), CoreError> {
         let statuses = self.sources.write().await.probe_all().await;
-        let Some(transport) = self.sources.read().await.primary_connected() else {
+        let connected = self.sources.read().await.all_connected();
+        if connected.is_empty() {
             self.record_offline_notice(&statuses).await;
             self.publish_snapshot().await;
             return Ok(());
-        };
+        }
 
-        let catalog_bytes = transport.read_bytes("catalog.json", MAX_MANIFEST_BYTES).await?;
-        let catalog = Catalog::from_json_bytes(&catalog_bytes)?;
-        let _ = std::fs::write(
-            self.layout.manifests_cache_dir().join("catalog.json"),
-            &catalog_bytes,
-        );
+        let cache_dir = self.layout.manifests_cache_dir();
+        let mut primary_catalog: Option<Catalog> = None;
+        let mut merged_apps: Vec<CatalogAppEntry> = Vec::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut loaded_manifests: BTreeMap<String, AppManifest> = BTreeMap::new();
+        let mut checked_update = false;
 
-        let loaded_manifests =
-            Self::load_app_manifests(&transport, &catalog, &self.layout.manifests_cache_dir()).await;
-        self.maybe_check_self_update(&transport, &catalog).await;
+        for (src_cfg, transport) in &connected {
+            let Ok(catalog_bytes) = transport.read_bytes("catalog.json", MAX_MANIFEST_BYTES).await else {
+                continue;
+            };
+            let Ok(cat) = Catalog::from_json_bytes(&catalog_bytes) else {
+                continue;
+            };
 
-        *self.catalog.write().await = Some(catalog);
+            if primary_catalog.is_none() {
+                let _ = std::fs::write(cache_dir.join("catalog.json"), &catalog_bytes);
+                primary_catalog = Some(cat.clone());
+            }
+
+            if !checked_update && cat.launcher.is_some() {
+                self.maybe_check_self_update(transport, &cat).await;
+                checked_update = true;
+            }
+
+            let source_label = if src_cfg.name.trim().is_empty() {
+                cat.repo_name.clone()
+            } else {
+                src_cfg.name.clone()
+            };
+
+            Self::merge_source_apps(
+                transport,
+                &cat,
+                &src_cfg.id,
+                &source_label,
+                &cache_dir,
+                &mut seen_ids,
+                &mut merged_apps,
+                &mut loaded_manifests,
+            )
+            .await;
+        }
+
+        *self.catalog.write().await = primary_catalog;
+        *self.catalog_apps.write().await = merged_apps;
         *self.manifests.write().await = loaded_manifests;
         *self.last_notice.write().await = None;
         self.publish_snapshot().await;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn merge_source_apps(
+        transport: &Arc<dyn Transport>,
+        catalog: &Catalog,
+        source_id: &str,
+        source_name: &str,
+        cache_dir: &Path,
+        seen_ids: &mut BTreeSet<String>,
+        merged_apps: &mut Vec<CatalogAppEntry>,
+        loaded_manifests: &mut BTreeMap<String, AppManifest>,
+    ) {
+        for summary in &catalog.apps {
+            if !seen_ids.insert(summary.id.clone()) {
+                continue;
+            }
+            if let Ok(bytes) = transport.read_bytes(&summary.manifest, MAX_MANIFEST_BYTES).await
+                && let Ok(parsed) = AppManifest::from_json_bytes(&bytes)
+            {
+                let _ = std::fs::write(cache_dir.join(format!("{}.json", summary.id)), &bytes);
+                loaded_manifests.insert(summary.id.clone(), parsed);
+            }
+            merged_apps.push(CatalogAppEntry {
+                summary: summary.clone(),
+                source_id: source_id.to_owned(),
+                source_name: source_name.to_owned(),
+            });
+        }
     }
 
     async fn record_offline_notice(&self, statuses: &[SourceStatus]) {
@@ -191,25 +301,8 @@ impl Engine {
                 Some("内网 SMB 共享尚未登录，请点击顶部“立即登录”按钮连接分发源。".into());
         } else if statuses.is_empty() {
             *self.last_notice.write().await =
-                Some("尚未配置分发源，请前往“设置与分发源”添加 SMB 或 HTTP 源。".into());
+                Some("尚未配置分发源，请前往“设置与分发源”添加本地、SMB 或 HTTP 源。".into());
         }
-    }
-
-    async fn load_app_manifests(
-        transport: &Arc<dyn Transport>,
-        catalog: &Catalog,
-        cache_dir: &Path,
-    ) -> BTreeMap<String, AppManifest> {
-        let mut loaded = BTreeMap::new();
-        for summary in &catalog.apps {
-            if let Ok(bytes) = transport.read_bytes(&summary.manifest, MAX_MANIFEST_BYTES).await
-                && let Ok(parsed) = AppManifest::from_json_bytes(&bytes)
-            {
-                let _ = std::fs::write(cache_dir.join(format!("{}.json", summary.id)), &bytes);
-                loaded.insert(summary.id.clone(), parsed);
-            }
-        }
-        loaded
     }
 
     async fn maybe_check_self_update(&self, transport: &Arc<dyn Transport>, catalog: &Catalog) {
@@ -259,9 +352,13 @@ impl Engine {
         Ok(health)
     }
 
-    /// Updates `DrydockConfig`, persists `config.toml`, rebuilds `SourceManager`, and refreshes.
+    /// Updates `DrydockConfig`, persists `config.toml`, rebuilds `SourceManager`, and publishes.
     pub async fn update_config(&self, mut new_cfg: DrydockConfig) -> Result<(), CoreError> {
         new_cfg.downloads.max_concurrent = new_cfg.downloads.max_concurrent.clamp(1, 4);
+        new_cfg.paths.default_install_root = sanitize_user_path(&new_cfg.paths.default_install_root);
+        for src in &mut new_cfg.sources {
+            src.url = sanitize_user_path(&src.url);
+        }
         save_config(&self.layout, &new_cfg)?;
         self.download_pool.set_limit(new_cfg.downloads.max_concurrent);
         *self.sources.write().await = SourceManager::from_configs(new_cfg.sources.clone());
@@ -270,7 +367,19 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn add_or_update_source(&self, source: SourceConfig) -> Result<(), CoreError> {
+    pub async fn update_ui_config(&self, ui: UiConfig) -> Result<(), CoreError> {
+        let mut cfg = self.config.read().await.clone();
+        let index_changed = cfg.ui.index_start_menu != ui.index_start_menu;
+        cfg.ui = ui;
+        self.update_config(cfg).await?;
+        if index_changed {
+            self.refresh_start_menu_index().await;
+        }
+        Ok(())
+    }
+
+    pub async fn add_or_update_source(&self, mut source: SourceConfig) -> Result<(), CoreError> {
+        source.url = sanitize_user_path(&source.url);
         let mut cfg = self.config.read().await.clone();
         if let Some(existing) = cfg.sources.iter_mut().find(|s| s.id == source.id) {
             *existing = source;
@@ -283,6 +392,27 @@ impl Engine {
     pub async fn remove_source(&self, source_id: &str) -> Result<(), CoreError> {
         let mut cfg = self.config.read().await.clone();
         cfg.sources.retain(|s| s.id != source_id);
+        self.update_config(cfg).await
+    }
+
+    pub async fn add_custom_app(&self, mut app: CustomLocalApp) -> Result<(), CoreError> {
+        app.exe_path = sanitize_user_path(&app.exe_path);
+        app.working_dir = app
+            .working_dir
+            .map(|d| sanitize_user_path(&d))
+            .filter(|s| !s.is_empty());
+        let mut cfg = self.config.read().await.clone();
+        if let Some(existing) = cfg.custom_apps.iter_mut().find(|a| a.id == app.id) {
+            *existing = app;
+        } else {
+            cfg.custom_apps.push(app);
+        }
+        self.update_config(cfg).await
+    }
+
+    pub async fn remove_custom_app(&self, app_id: &str) -> Result<(), CoreError> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.custom_apps.retain(|a| a.id != app_id);
         self.update_config(cfg).await
     }
 
@@ -302,29 +432,11 @@ impl Engine {
         self.layout.default_app_dir(&cfg, subdir)
     }
 
-    /// Installs or upgrades an application according to `InstallRequest`.
+    /// Installs or upgrades an application from its owning connected source.
     pub async fn install_app(self: &Arc<Self>, req: InstallRequest) -> Result<(), CoreError> {
-        let transport = self
-            .sources
-            .read()
-            .await
-            .primary_connected()
-            .ok_or(drydock_transport::TransportError::NoAvailableSource)?;
-
-        let (summary_manifest_path, manifest) = {
-            let catalog = self.catalog.read().await;
-            let summary_path = catalog
-                .as_ref()
-                .and_then(|c| c.apps.iter().find(|a| a.id == req.app_id))
-                .map(|a| a.manifest.clone())
-                .unwrap_or_else(|| format!("apps/{}/manifest.json", req.app_id));
-
-            let manifests = self.manifests.read().await;
-            let manifest = manifests.get(&req.app_id).cloned().ok_or_else(|| {
-                CoreError::InstallFailed(format!("manifest for `{}` is not loaded", req.app_id))
-            })?;
-            (summary_path, manifest)
-        };
+        let (summary_manifest_path, owning_source_id, manifest) =
+            self.resolve_install_meta(&req.app_id).await?;
+        let transport = self.resolve_transport_for(owning_source_id.as_deref()).await?;
 
         let manifest_dir = Path::new(&summary_manifest_path)
             .parent()
@@ -332,7 +444,7 @@ impl Engine {
             .unwrap_or_default();
 
         let target_dir = match req.custom_target_dir {
-            Some(dir) => dir,
+            Some(dir) => PathBuf::from(sanitize_user_path(&dir.to_string_lossy())),
             None => self.default_install_dir_for(&req.app_id).await?,
         };
 
@@ -342,53 +454,27 @@ impl Engine {
                 .validate_install_target(&req.app_id, &target_dir, &state)?;
         }
 
-        let task_id = format!("{}-{}", req.app_id, chrono::Utc::now().timestamp_millis());
+        let task_id = format!("{}-{}", req.app_id, Utc::now().timestamp_millis());
         let cancel = CancelFlag::new();
         self.cancellations
             .write()
             .await
             .insert(task_id.clone(), cancel.clone());
 
-        self.tasks.write().await.push(TaskInfo {
-            id: task_id.clone(),
-            app_id: req.app_id.clone(),
-            title: manifest.name().to_owned(),
-            phase: TaskPhase::Queued,
-            downloaded_bytes: 0,
-            total_bytes: None,
-            error: None,
-        });
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.push(TaskInfo {
+                id: task_id.clone(),
+                app_id: req.app_id.clone(),
+                title: manifest.name().to_owned(),
+                phase: TaskPhase::Queued,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                error: None,
+            });
+        }
         self.publish_snapshot().await;
 
-        let engine_weak = Arc::downgrade(self);
-        let tid_cb = task_id.clone();
-        let rt_handle = tokio::runtime::Handle::current();
-        let last_emit = Arc::new(std::sync::Mutex::new(
-            std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now),
-        ));
-        let on_phase: Arc<PhaseCallback> = Arc::new(move |phase: InstallPhase| {
-            if let InstallPhase::Downloading {
-                downloaded, total, ..
-            } = &phase
-            {
-                let finished = total.is_some_and(|t| *downloaded >= t);
-                if !finished && let Ok(mut guard) = last_emit.lock() {
-                    if guard.elapsed() < std::time::Duration::from_millis(100) {
-                        return;
-                    }
-                    *guard = std::time::Instant::now();
-                }
-            }
-            if let Some(eng) = engine_weak.upgrade() {
-                let tid = tid_cb.clone();
-                rt_handle.spawn(async move {
-                    eng.update_task_phase(&tid, phase).await;
-                });
-            }
-        });
-
+        let on_phase = self.build_phase_callback(&task_id);
         let ctx = InstallContext {
             transport: &transport,
             layout: &self.layout,
@@ -407,15 +493,140 @@ impl Engine {
         };
 
         self.cancellations.write().await.remove(&task_id);
+        self.finalize_install_result(&task_id, &req.app_id, result).await
+    }
 
+    async fn resolve_install_meta(
+        &self,
+        app_id: &str,
+    ) -> Result<(String, Option<String>, AppManifest), CoreError> {
+        let catalog_apps = self.catalog_apps.read().await;
+        let entry = catalog_apps.iter().find(|a| a.summary.id == app_id);
+        let summary_path = entry
+            .map(|a| a.summary.manifest.clone())
+            .unwrap_or_else(|| format!("apps/{app_id}/manifest.json"));
+        let source_id = entry.map(|a| a.source_id.clone());
+
+        let manifests = self.manifests.read().await;
+        let manifest = manifests
+            .get(app_id)
+            .cloned()
+            .ok_or_else(|| CoreError::InstallFailed(format!("manifest for `{app_id}` is not loaded")))?;
+        Ok((summary_path, source_id, manifest))
+    }
+
+    async fn resolve_transport_for(&self, source_id: Option<&str>) -> Result<Arc<dyn Transport>, CoreError> {
+        let mgr = self.sources.read().await;
+        if let Some(sid) = source_id
+            && let Some(t) = mgr.transport_by_id(sid)
+        {
+            return Ok(t);
+        }
+        mgr.primary_connected()
+            .ok_or_else(|| drydock_transport::TransportError::NoAvailableSource.into())
+    }
+
+    fn build_phase_callback(self: &Arc<Self>, task_id: &str) -> Arc<PhaseCallback> {
+        let engine_weak = Arc::downgrade(self);
+        let tid_cb = task_id.to_owned();
+        let rt_handle = tokio::runtime::Handle::current();
+        let last_emit = Arc::new(StdMutex::new(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+        ));
+
+        Arc::new(move |phase: InstallPhase| {
+            let should_publish = match &phase {
+                InstallPhase::Downloading {
+                    downloaded, total, ..
+                } => {
+                    let finished = total.is_some_and(|t| *downloaded >= t);
+                    if finished {
+                        true
+                    } else if let Ok(mut guard) = last_emit.lock() {
+                        if guard.elapsed() >= std::time::Duration::from_millis(100) {
+                            *guard = std::time::Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => true,
+            };
+
+            if let Some(eng) = engine_weak.upgrade() {
+                // Synchronous in-place mutation preserves strict phase ordering and
+                // guarantees terminal states (`Completed`/`Failed`/`Cancelled`) are never overwritten.
+                eng.apply_task_phase_sync(&tid_cb, phase);
+                if should_publish {
+                    rt_handle.spawn(async move {
+                        eng.publish_snapshot().await;
+                    });
+                }
+            }
+        })
+    }
+
+    fn apply_task_phase_sync(&self, task_id: &str, phase: InstallPhase) {
+        if let Ok(mut tasks) = self.tasks.lock()
+            && let Some(t) = tasks.iter_mut().find(|t| t.id == task_id)
+        {
+            if t.phase.is_terminal() {
+                return;
+            }
+            match phase {
+                InstallPhase::Queued => t.phase = TaskPhase::Queued,
+                InstallPhase::Downloading {
+                    downloaded, total, ..
+                } => {
+                    if t.phase != TaskPhase::Cancelling {
+                        t.phase = TaskPhase::Downloading;
+                    }
+                    t.downloaded_bytes = downloaded;
+                    t.total_bytes = total;
+                }
+                InstallPhase::Verifying { .. } => {
+                    if t.phase != TaskPhase::Cancelling {
+                        t.phase = TaskPhase::Verifying;
+                    }
+                }
+                InstallPhase::Extracting { .. } => {
+                    if t.phase != TaskPhase::Cancelling {
+                        t.phase = TaskPhase::Extracting;
+                    }
+                }
+                InstallPhase::RunningInstaller { .. } => {
+                    if t.phase != TaskPhase::Cancelling {
+                        t.phase = TaskPhase::RunningInstaller;
+                    }
+                }
+                InstallPhase::Finalizing => {
+                    if t.phase != TaskPhase::Cancelling {
+                        t.phase = TaskPhase::Finalizing;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finalize_install_result(
+        &self,
+        task_id: &str,
+        app_id: &str,
+        result: Result<drydock_manifest::InstalledEntry, CoreError>,
+    ) -> Result<(), CoreError> {
         match result {
             Ok(entry) => {
                 {
                     let mut state = self.state.write().await;
-                    state.installed.insert(req.app_id.clone(), entry);
+                    state.installed.insert(app_id.to_owned(), entry);
                     save_state(&self.layout, &state)?;
                 }
-                self.finish_task(&task_id, TaskPhase::Completed, None).await;
+                self.finish_task(task_id, TaskPhase::Completed, None).await;
                 Ok(())
             }
             Err(err) => {
@@ -427,22 +638,120 @@ impl Engine {
                 } else {
                     TaskPhase::Failed
                 };
-                self.finish_task(&task_id, phase, Some(err.to_string())).await;
+                let msg = if phase == TaskPhase::Cancelled {
+                    None
+                } else {
+                    Some(err.to_string())
+                };
+                self.finish_task(task_id, phase, msg).await;
                 Err(err)
             }
         }
     }
 
     pub async fn cancel_task(&self, task_id: &str) {
-        if let Some(flag) = self.cancellations.read().await.get(task_id) {
+        let had_active = if let Some(flag) = self.cancellations.read().await.get(task_id) {
             flag.cancel();
+            true
+        } else {
+            false
+        };
+
+        if let Ok(mut tasks) = self.tasks.lock()
+            && let Some(t) = tasks.iter_mut().find(|t| t.id == task_id)
+            && !t.phase.is_terminal()
+        {
+            t.phase = if had_active {
+                TaskPhase::Cancelling
+            } else {
+                TaskPhase::Cancelled
+            };
         }
+        self.publish_snapshot().await;
+    }
+
+    pub async fn remove_task(&self, task_id: &str) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.retain(|t| t.id != task_id || !t.phase.is_terminal());
+        }
+        self.publish_snapshot().await;
+    }
+
+    pub async fn clear_finished_tasks(&self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.retain(|t| !t.phase.is_terminal());
+        }
+        self.publish_snapshot().await;
+    }
+
+    async fn record_launch_key(&self, key: &str) {
+        let mut state = self.state.write().await;
+        let rec = state
+            .launch_history
+            .entry(key.to_owned())
+            .or_insert(LaunchRecord {
+                last_launched_at: Utc::now(),
+                launch_count: 0,
+            });
+        rec.last_launched_at = Utc::now();
+        rec.launch_count = rec.launch_count.saturating_add(1);
+        let _ = save_state(&self.layout, &state);
+        drop(state);
+        self.publish_snapshot().await;
     }
 
     pub async fn launch_app(&self, app_id: &str) -> Result<(), CoreError> {
-        let state = self.state.read().await;
-        let manifests = self.manifests.read().await;
-        launch_installed_app(app_id, &state, &self.layout, manifests.get(app_id), &[])
+        {
+            let state = self.state.read().await;
+            let manifests = self.manifests.read().await;
+            launch_installed_app(app_id, &state, &self.layout, manifests.get(app_id), &[])?;
+        }
+        self.record_launch_key(&format!("drydock:{app_id}")).await;
+        Ok(())
+    }
+
+    pub async fn launch_custom_app(&self, custom_id: &str) -> Result<(), CoreError> {
+        let app = self
+            .config
+            .read()
+            .await
+            .custom_apps
+            .iter()
+            .find(|a| a.id == custom_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotInstalled(custom_id.to_owned()))?;
+        let exe = PathBuf::from(&app.exe_path);
+        let wd = app.working_dir.as_deref().map(PathBuf::from);
+        open_shell_target(&exe, &app.args, wd.as_deref())?;
+        self.record_launch_key(&format!("custom:{custom_id}")).await;
+        Ok(())
+    }
+
+    pub async fn launch_start_menu_app(&self, sm_id: &str) -> Result<(), CoreError> {
+        let app = self
+            .start_menu_apps
+            .read()
+            .await
+            .iter()
+            .find(|a| a.id == sm_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotInstalled(sm_id.to_owned()))?;
+        open_shell_target(&app.shortcut_path, &[], None)?;
+        self.record_launch_key(sm_id).await;
+        Ok(())
+    }
+
+    /// Dispatches a unified Quick Launcher / tray menu key (`drydock:<id>`, `custom:<id>`, `startmenu:<id>`).
+    pub async fn launch_quick_key(&self, key: &str) -> Result<(), CoreError> {
+        if let Some(id) = key.strip_prefix("drydock:") {
+            self.launch_app(id).await
+        } else if let Some(id) = key.strip_prefix("custom:") {
+            self.launch_custom_app(id).await
+        } else if key.starts_with("startmenu:") {
+            self.launch_start_menu_app(key).await
+        } else {
+            self.launch_app(key).await
+        }
     }
 
     pub async fn uninstall_app(&self, app_id: &str) -> Result<(), CoreError> {
@@ -455,8 +764,9 @@ impl Engine {
     }
 
     pub async fn relocate_app(&self, app_id: &str, new_dir: &Path) -> Result<(), CoreError> {
+        let clean = PathBuf::from(sanitize_user_path(&new_dir.to_string_lossy()));
         let mut state = self.state.write().await;
-        relocate_installed_app(app_id, new_dir, &mut state, &self.layout)?;
+        relocate_installed_app(app_id, &clean, &mut state, &self.layout)?;
         drop(state);
         self.publish_snapshot().await;
         Ok(())
@@ -500,46 +810,186 @@ impl Engine {
         .await
     }
 
-    async fn update_task_phase(&self, task_id: &str, phase: InstallPhase) {
-        let mut tasks = self.tasks.write().await;
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
-            match phase {
-                InstallPhase::Queued => t.phase = TaskPhase::Queued,
-                InstallPhase::Downloading {
-                    downloaded, total, ..
-                } => {
-                    t.phase = TaskPhase::Downloading;
-                    t.downloaded_bytes = downloaded;
-                    t.total_bytes = total;
-                }
-                InstallPhase::Verifying { .. } => t.phase = TaskPhase::Verifying,
-                InstallPhase::Extracting { .. } => t.phase = TaskPhase::Extracting,
-                InstallPhase::RunningInstaller { .. } => t.phase = TaskPhase::RunningInstaller,
-                InstallPhase::Finalizing => t.phase = TaskPhase::Finalizing,
-            }
-        }
-        drop(tasks);
-        self.publish_snapshot().await;
-    }
-
     async fn finish_task(&self, task_id: &str, phase: TaskPhase, error: Option<String>) {
-        let mut tasks = self.tasks.write().await;
-        if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
+        if let Ok(mut tasks) = self.tasks.lock()
+            && let Some(t) = tasks.iter_mut().find(|t| t.id == task_id)
+        {
             t.phase = phase;
             t.error = error;
+            if phase == TaskPhase::Completed
+                && let Some(total) = t.total_bytes
+            {
+                t.downloaded_bytes = total;
+            }
         }
-        drop(tasks);
         self.publish_snapshot().await;
     }
 }
 
-fn load_cached_catalog(layout: &PathLayout) -> (Option<Catalog>, BTreeMap<String, AppManifest>) {
+/// Builds the unified searchable Quick Launcher item list (Drydock installed + custom local
+/// `.exe` apps + Windows Start Menu shortcuts + uninstalled catalog apps) with Pinyin keys.
+pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) -> Vec<QuickLaunchItem> {
+    let mut items = Vec::new();
+    let mut seen_drydock: BTreeSet<String> = BTreeSet::new();
+
+    for entry in &snapshot.catalog_apps {
+        let app = &entry.summary;
+        seen_drydock.insert(app.id.clone());
+        let key = format!("drydock:{}", app.id);
+        let hist = snapshot.state.launch_history.get(&key);
+        let installed = snapshot.state.installed.get(&app.id);
+
+        let (kind, subtitle, open_dir_path) = if let Some(inst) = installed {
+            let dir = layout.resolve_stored_path(&inst.install_dir);
+            (
+                QuickLaunchKind::DrydockInstalled,
+                format!("已安装 v{} · {}", inst.version, dir.display()),
+                Some(dir),
+            )
+        } else {
+            (
+                QuickLaunchKind::DrydockCatalog,
+                format!("未安装 v{} · 来自 {}", app.latest_version, entry.source_name),
+                None,
+            )
+        };
+
+        let mut extras: Vec<&str> = vec![&app.id, &app.category, &entry.source_name];
+        for t in &app.tags {
+            extras.push(t.as_str());
+        }
+
+        items.push(QuickLaunchItem {
+            key,
+            app_id: app.id.clone(),
+            name: app.name.clone(),
+            subtitle,
+            category: app.category.clone(),
+            source_label: entry.source_name.clone(),
+            kind,
+            tags: app.tags.clone(),
+            launch_count: hist.map_or(0, |h| h.launch_count),
+            last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
+            open_dir_path,
+            search_keys: PinyinKeys::build(&app.name, &extras),
+        });
+    }
+
+    // Offline / installed apps not currently present in any online catalog
+    for (id, inst) in &snapshot.state.installed {
+        if seen_drydock.contains(id) {
+            continue;
+        }
+        let key = format!("drydock:{id}");
+        let hist = snapshot.state.launch_history.get(&key);
+        let dir = layout.resolve_stored_path(&inst.install_dir);
+        let name = snapshot
+            .manifests
+            .get(id)
+            .map(|m| m.name().to_owned())
+            .unwrap_or_else(|| id.clone());
+        let extras = [id.as_str(), "offline", "离线"];
+        items.push(QuickLaunchItem {
+            key,
+            app_id: id.clone(),
+            name: name.clone(),
+            subtitle: format!("已安装 v{} · {}", inst.version, dir.display()),
+            category: "本地已装".to_owned(),
+            source_label: "本地已装".to_owned(),
+            kind: QuickLaunchKind::DrydockInstalled,
+            tags: vec![],
+            launch_count: hist.map_or(0, |h| h.launch_count),
+            last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
+            open_dir_path: Some(dir),
+            search_keys: PinyinKeys::build(&name, &extras),
+        });
+    }
+
+    // User-added custom local executables
+    for custom in &snapshot.config.custom_apps {
+        let key = format!("custom:{}", custom.id);
+        let hist = snapshot.state.launch_history.get(&key);
+        let exe_path = PathBuf::from(&custom.exe_path);
+        let open_dir = exe_path.parent().map(Path::to_path_buf);
+        let mut extras: Vec<&str> = vec![&custom.id, &custom.category, "自定义", "local"];
+        for t in &custom.tags {
+            extras.push(t.as_str());
+        }
+        items.push(QuickLaunchItem {
+            key,
+            app_id: custom.id.clone(),
+            name: custom.name.clone(),
+            subtitle: custom.exe_path.clone(),
+            category: custom.category.clone(),
+            source_label: "本机自定义".to_owned(),
+            kind: QuickLaunchKind::CustomLocal,
+            tags: custom.tags.clone(),
+            launch_count: hist.map_or(0, |h| h.launch_count),
+            last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
+            open_dir_path: open_dir,
+            search_keys: PinyinKeys::build(&custom.name, &extras),
+        });
+    }
+
+    // Windows Start Menu shortcuts
+    for sm in &snapshot.start_menu_apps {
+        let hist = snapshot.state.launch_history.get(&sm.id);
+        let open_dir = sm.shortcut_path.parent().map(Path::to_path_buf);
+        let extras = [sm.folder_category.as_str(), "开始菜单", "startmenu"];
+        items.push(QuickLaunchItem {
+            key: sm.id.clone(),
+            app_id: sm.id.clone(),
+            name: sm.name.clone(),
+            subtitle: format!("开始菜单 · {}", sm.folder_category),
+            category: sm.folder_category.clone(),
+            source_label: "开始菜单".to_owned(),
+            kind: QuickLaunchKind::StartMenu,
+            tags: vec![],
+            launch_count: hist.map_or(0, |h| h.launch_count),
+            last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
+            open_dir_path: open_dir,
+            search_keys: PinyinKeys::build(&sm.name, &extras),
+        });
+    }
+
+    items
+}
+
+/// Returns up to 6 most recently launched apps for the Windows system tray context menu.
+pub fn build_recent_menu_items(snapshot: &EngineSnapshot, layout: &PathLayout) -> Vec<RecentAppMenuItem> {
+    let mut items = build_quick_launch_items(snapshot, layout);
+    items.retain(|i| {
+        i.last_launched_ms > 0
+            && matches!(
+                i.kind,
+                QuickLaunchKind::DrydockInstalled | QuickLaunchKind::CustomLocal | QuickLaunchKind::StartMenu
+            )
+    });
+    items.sort_by_key(|a| std::cmp::Reverse(a.last_launched_ms));
+    items
+        .into_iter()
+        .take(6)
+        .map(|i| RecentAppMenuItem {
+            key: i.key,
+            label: format!("启动 {}", i.name),
+        })
+        .collect()
+}
+
+fn load_cached_catalog(
+    layout: &PathLayout,
+) -> (
+    Option<Catalog>,
+    Vec<CatalogAppEntry>,
+    BTreeMap<String, AppManifest>,
+) {
     let cache_dir = layout.manifests_cache_dir();
     let catalog = std::fs::read(cache_dir.join("catalog.json"))
         .ok()
         .and_then(|bytes| Catalog::from_json_bytes(&bytes).ok());
 
     let mut manifests = BTreeMap::new();
+    let mut entries = Vec::new();
     if let Some(cat) = &catalog {
         for app in &cat.apps {
             if let Ok(bytes) = std::fs::read(cache_dir.join(format!("{}.json", app.id)))
@@ -547,7 +997,12 @@ fn load_cached_catalog(layout: &PathLayout) -> (Option<Catalog>, BTreeMap<String
             {
                 manifests.insert(app.id.clone(), parsed);
             }
+            entries.push(CatalogAppEntry {
+                summary: app.clone(),
+                source_id: "cached".to_owned(),
+                source_name: format!("{} (离线缓存)", cat.repo_name),
+            });
         }
     }
-    (catalog, manifests)
+    (catalog, entries, manifests)
 }

@@ -3,22 +3,25 @@ use std::io::Write;
 use std::path::Path;
 
 use drydock_manifest::{DrydockConfig, LocalState};
+use drydock_win::rename_with_retry;
 
 use crate::error::CoreError;
 use crate::paths::PathLayout;
 
-/// Atomically writes `bytes` to `path` via `<path>.tmp` -> `sync_all` -> `rename`.
+/// Atomically writes `bytes` to `path` via `<path>.tmp` -> `sync_all` -> retryable `rename`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|e| CoreError::io_path("创建目录", parent, e))?;
     }
     let tmp = path.with_extension("tmp");
     {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        let mut file = File::create(&tmp).map_err(|e| CoreError::io_path("创建临时文件", &tmp, e))?;
+        file.write_all(bytes)
+            .map_err(|e| CoreError::io_path("写入文件", &tmp, e))?;
+        file.sync_all()
+            .map_err(|e| CoreError::io_path("刷新文件落盘", &tmp, e))?;
     }
-    fs::rename(&tmp, path)?;
+    rename_with_retry(&tmp, path).map_err(|e| CoreError::io_path("写入目标文件", path, e))?;
     Ok(())
 }
 
@@ -27,7 +30,7 @@ pub fn load_config(layout: &PathLayout) -> Result<DrydockConfig, CoreError> {
     if !path.is_file() {
         return Ok(DrydockConfig::default());
     }
-    let text = fs::read_to_string(path)?;
+    let text = fs::read_to_string(&path).map_err(|e| CoreError::io_path("读取配置", &path, e))?;
     Ok(DrydockConfig::from_toml_str(&text)?)
 }
 
@@ -41,7 +44,7 @@ pub fn load_state(layout: &PathLayout) -> Result<LocalState, CoreError> {
     if !path.is_file() {
         return Ok(LocalState::default());
     }
-    let bytes = fs::read(path)?;
+    let bytes = fs::read(&path).map_err(|e| CoreError::io_path("读取状态", &path, e))?;
     Ok(LocalState::from_json_bytes(&bytes)?)
 }
 

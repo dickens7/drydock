@@ -90,6 +90,60 @@ impl Default for UpdateConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreference {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfig {
+    #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_quick_launch_hotkey")]
+    pub quick_launch_hotkey: String,
+    #[serde(default = "default_true")]
+    pub index_start_menu: bool,
+}
+
+fn default_quick_launch_hotkey() -> String {
+    "Alt+Space".to_owned()
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::Dark,
+            close_to_tray: true,
+            quick_launch_hotkey: default_quick_launch_hotkey(),
+            index_start_menu: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomLocalApp {
+    pub id: String,
+    pub name: String,
+    pub exe_path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default = "default_custom_category")]
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_custom_category() -> String {
+    "本地工具".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrydockConfig {
     #[serde(default = "default_schema_version")]
@@ -101,7 +155,11 @@ pub struct DrydockConfig {
     #[serde(default)]
     pub update: UpdateConfig,
     #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    #[serde(default)]
+    pub custom_apps: Vec<CustomLocalApp>,
 }
 
 fn default_schema_version() -> u32 {
@@ -115,7 +173,9 @@ impl Default for DrydockConfig {
             paths: PathsConfig::default(),
             downloads: DownloadsConfig::default(),
             update: UpdateConfig::default(),
+            ui: UiConfig::default(),
             sources: Vec::new(),
+            custom_apps: Vec::new(),
         }
     }
 }

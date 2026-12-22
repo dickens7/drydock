@@ -97,6 +97,22 @@ pub fn validate_sha256_hex(digest: &str) -> Result<(), ManifestError> {
     Ok(())
 }
 
+/// Strips surrounding whitespace and matching outer quotes (`"..."` or `'...'`) from user-entered
+/// paths or URLs (e.g. Windows Explorer "Copy as path" pastes `"F:\debug\drydock-repo"`).
+pub fn sanitize_user_path(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            s = inner.trim();
+        } else if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

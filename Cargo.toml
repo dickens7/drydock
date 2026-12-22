@@ -57,6 +57,12 @@ zstd = "0.13"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 tempfile = "3"
+pinyin = "0.11"
+raw-window-handle = "0.6"
+tray-icon = { version = "0.28", default-features = false }
+global-hotkey = "0.11"
+rfd = { version = "0.18", default-features = false }
+winresource = "0.1"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WNet",

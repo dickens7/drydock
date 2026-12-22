@@ -1,6 +1,35 @@
+use std::sync::Arc;
+
 use drydock_core::TaskPhase;
 use drydock_manifest::{AppKind, ArtifactFormat, SourceKind};
 use drydock_transport::SourceHealth;
+use gpui_kit::{Image, ImageFormat, Window};
+
+pub const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../assets/drydock-256.png");
+pub const TRAY_ICON_RGBA_32: &[u8] = include_bytes!("../../../assets/drydock-32.rgba");
+
+pub fn load_brand_icon() -> Arc<Image> {
+    Arc::new(Image::from_bytes(ImageFormat::Png, BRAND_ICON_PNG.to_vec()))
+}
+
+pub fn extract_window_hwnd(window: &Window) -> isize {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win) = handle.as_raw()
+        {
+            return win.hwnd.get();
+        }
+        0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        0
+    }
+}
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -57,8 +86,18 @@ pub fn task_phase_label(phase: &TaskPhase) -> &'static str {
         TaskPhase::Extracting => "解压中",
         TaskPhase::RunningInstaller => "静默安装中",
         TaskPhase::Finalizing => "收尾写入状态",
+        TaskPhase::Cancelling => "正在取消...",
         TaskPhase::Completed => "已完成",
         TaskPhase::Failed => "失败",
         TaskPhase::Cancelled => "已取消",
     }
+}
+
+pub fn open_folder_in_file_manager(dir: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
 }

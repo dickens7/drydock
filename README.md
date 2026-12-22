@@ -4,10 +4,13 @@ A fast Windows-first application & Unity Editor launcher built with Rust and [`g
 
 ## Features
 
-- **Dual Distribution Sources (SMB + HTTP)**: Priority-ordered multi-source catalog with automatic fallback, resume support, and non-intrusive SMB authentication (UI status banner + Windows native credential dialog via `WNetUseConnectionW`, zero `cmd`/`powershell`/`net use` invocation).
+- **Multi-Source Distribution (SMB + HTTP + Local)**: Merges catalogs across all connected sources in priority order with source attribution badges, status/source/category filters, resume support, and non-intrusive Windows native SMB authentication (`WNetUseConnectionW`, zero `cmd`/`powershell`/`net use` invocation).
+- **Spotlight-Style Quick Launcher (`Alt+Space`) & Pinyin Search**: Global hotkey popup (`global-hotkey`) searching Drydock apps, manually added local `.exe` tools, and Windows Start Menu shortcuts with full Pinyin, initials, and polyphone matching plus recency/frequency ranking.
+- **Native System Tray & Single-Instance Wakeup**: `tray-icon` + native context menu with recent apps quick-launch, configurable close-to-tray (`--minimized` silent startup), and automatic window restoration on relaunch.
+- **Graphical Packager Mode (`drydock --pack`)**: Pass `--pack` (or `--packager`) to unlock the built-in graphical repository packager for `.exe`/`.zip`/`.tar.zst` apps, Unity folders, `catalog.json`, and Ed25519 self-update signing (sharing logic with `drydock-pack.exe` CLI).
 - **Unity Editor + Modules**: Direct installation from official Unity NSIS `.exe` installers (`/S /D=<path>`) batched under a single UAC prompt via minimal `drydock-helper.exe`, plus companion `.zip`/`.tar.zst` modules (Android SDK/NDK/OpenJDK) and automatic Unity Hub `modules.json` generation.
 - **Standalone & Portable Self-Developed Apps**: First-class support for zero-install standalone `.exe` tools (`format: "raw-exe"`, drop-in atomic upgrades preserving sibling configs/logs) as well as multi-file `.zip`/`.tar.zst` bundles with `keep_paths` preservation.
-- **Portable Mode & Per-App Custom Directories**: Automatic portable mode (`portable.txt` or `--portable` / `--root <PATH>`) keeping all data and apps under one configurable root, plus per-app custom install path selection and Copy-First relocation.
+- **Portable Mode & Per-App Custom Directories**: Automatic portable mode (`portable.txt` or `--portable` / `--root <PATH>`), native Windows folder/file pickers (`rfd`), per-app custom install paths, and Copy-First relocation.
 - **Signed Launcher Self-Update**: Ed25519 verify-before-parse manifest checks, SHA256 + Ed25519 binary verification, Windows rename-while-running hot swap with automatic rollback.
 
 ## Workspace Layout

@@ -5,19 +5,27 @@ pub mod archive;
 pub mod engine;
 pub mod error;
 pub mod installer;
+pub mod packager;
 pub mod paths;
 pub mod pool;
 pub mod relocate;
+pub mod search;
 pub mod state_store;
 pub mod updater;
 
 pub use archive::{compute_file_sha256, extract_archive, verify_file_sha256};
-pub use engine::{Engine, EngineSnapshot, InstallRequest, TaskInfo, TaskPhase};
+pub use engine::{
+    CatalogAppEntry, Engine, EngineSnapshot, InstallRequest, TaskInfo, TaskPhase, build_quick_launch_items,
+    build_recent_menu_items,
+};
 pub use error::CoreError;
 pub use installer::{InstallPhase, is_detect_rule_satisfied};
 pub use paths::{PathLayout, RunMode};
 pub use pool::{DownloadPool, InstallQueue};
 pub use relocate::relocate_installed_app;
+pub use search::{
+    PinyinKeys, QuickLaunchItem, QuickLaunchKind, matches_pinyin_query, search_quick_launch, to_pinyin_forms,
+};
 pub use updater::{EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable};
 
 #[cfg(test)]
@@ -56,6 +64,9 @@ mod tests {
                 default_args: vec![],
                 env: Default::default(),
                 keep_paths: vec![],
+                category: Some("Tools".to_owned()),
+                summary: Some("Shader analysis tool".to_owned()),
+                tags: vec!["shader".to_owned()],
                 create_desktop_shortcut: false,
                 create_start_menu_shortcut: false,
                 releases: vec![PortableRelease {

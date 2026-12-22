@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use drydock_transport::CancelFlag;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 
 /// Bounded concurrent download pool with dynamically adjustable limit (`1..=4`).
@@ -61,6 +62,25 @@ impl DownloadPool {
             self.inner.notify.notified().await;
         }
     }
+
+    /// Acquires a download slot or returns `None` immediately if `cancel` is triggered.
+    pub async fn acquire_cancellable(&self, cancel: &CancelFlag) -> Option<DownloadPermit> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            permit = self.acquire() => {
+                if cancel.is_cancelled() {
+                    drop(permit);
+                    None
+                } else {
+                    Some(permit)
+                }
+            }
+        }
+    }
 }
 
 /// Serializes all system-level installers (NSIS / MSI / VS Build Tools) so Windows
@@ -82,6 +102,24 @@ impl InstallQueue {
     pub async fn acquire(&self) -> InstallTurn {
         let guard = Arc::clone(&self.lock).lock_owned().await;
         InstallTurn { _guard: guard }
+    }
+
+    pub async fn acquire_cancellable(&self, cancel: &CancelFlag) -> Option<InstallTurn> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            turn = self.acquire() => {
+                if cancel.is_cancelled() {
+                    drop(turn);
+                    None
+                } else {
+                    Some(turn)
+                }
+            }
+        }
     }
 }
 
