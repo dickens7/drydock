@@ -236,21 +236,22 @@ mod tests {
 
     #[test]
     fn portable_mode_resolves_all_paths_under_root() {
-        let root = PathBuf::from("/tmp/drydock-portable");
+        let root = std::env::temp_dir().join("drydock-portable-test");
         let layout = PathLayout::portable(root.clone());
         let cfg = DrydockConfig::default();
 
-        assert_eq!(layout.config_file(), root.join("data/config.toml"));
+        assert_eq!(layout.config_file(), root.join("data").join("config.toml"));
         assert_eq!(layout.default_install_root(&cfg), root.join("apps"));
         assert_eq!(
             layout.default_app_dir(&cfg, "Unity/2022.3.50f1").unwrap(),
-            root.join("apps/Unity/2022.3.50f1")
+            root.join("apps").join("Unity").join("2022.3.50f1")
         );
     }
 
     #[test]
     fn blocks_nested_install_inside_another_managed_app() {
-        let layout = PathLayout::portable(PathBuf::from("/portable"));
+        let root = std::env::temp_dir().join("drydock-nesting-test");
+        let layout = PathLayout::portable(root.clone());
         let mut state = LocalState::default();
         state.installed.insert(
             "existing-app".to_owned(),
@@ -267,14 +268,16 @@ mod tests {
             },
         );
 
+        let nested = root.join("apps").join("existing").join("sub");
         let err = layout
-            .validate_install_target("new-app", Path::new("/portable/apps/existing/sub"), &state)
+            .validate_install_target("new-app", &nested, &state)
             .unwrap_err();
         assert!(matches!(err, CoreError::InvalidInstallDir { .. }));
 
+        let sibling = root.join("apps").join("new-app");
         assert!(
             layout
-                .validate_install_target("new-app", Path::new("/portable/apps/new-app"), &state)
+                .validate_install_target("new-app", &sibling, &state)
                 .is_ok()
         );
     }

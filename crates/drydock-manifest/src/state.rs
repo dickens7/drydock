@@ -117,27 +117,26 @@ mod tests {
 
     #[test]
     fn stored_path_uses_relative_inside_portable_root() {
-        let root = Path::new("/portable/drydock");
-        let inside = Path::new("/portable/drydock/apps/Unity/2022.3.50f1");
-        let outside = Path::new("/other/custom/tool");
+        let base = std::env::temp_dir();
+        let root = base.join("portable-drydock");
+        let inside = root.join("apps").join("Unity").join("2022.3.50f1");
+        let outside = base.join("other-custom-tool");
 
-        let stored_in = StoredPath::from_resolved(inside, Some(root));
+        let stored_in = StoredPath::from_resolved(&inside, Some(&root));
         assert_eq!(
             stored_in,
             StoredPath::RelativeToRoot {
                 path: "apps/Unity/2022.3.50f1".to_owned()
             }
         );
-        assert_eq!(
-            stored_in.resolve(Path::new("/moved/drydock")),
-            PathBuf::from("/moved/drydock/apps/Unity/2022.3.50f1")
-        );
+        let moved = base.join("moved-drydock");
+        assert_eq!(stored_in.resolve(&moved), moved.join("apps/Unity/2022.3.50f1"));
 
-        let stored_out = StoredPath::from_resolved(outside, Some(root));
+        let stored_out = StoredPath::from_resolved(&outside, Some(&root));
         assert_eq!(
             stored_out,
             StoredPath::Absolute {
-                path: "/other/custom/tool".to_owned()
+                path: outside.to_string_lossy().into_owned()
             }
         );
     }
