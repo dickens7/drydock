@@ -9,6 +9,7 @@ mod app;
 mod format;
 mod packager_view;
 mod quick_launcher;
+mod unity_projects_view;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -174,6 +175,7 @@ fn main() {
         let guard_open = Arc::clone(&single_guard);
         let desk_open = Arc::clone(&desktop);
         let desk_tx_open = desktop_tx.clone();
+        let ql_cb_tx_open = ql_cb_tx.clone();
         let quitting_close = Arc::clone(&quitting);
         let main_hwnd_open = Arc::clone(&main_hwnd);
         let main_entity_open = Arc::clone(&main_entity);
@@ -212,6 +214,7 @@ fn main() {
                     guard_open,
                     desk_open,
                     desk_tx_open,
+                    ql_cb_tx_open,
                     packager_enabled,
                     window,
                     cx,

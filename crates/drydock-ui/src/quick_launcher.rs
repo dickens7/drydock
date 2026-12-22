@@ -122,7 +122,10 @@ impl QuickLauncherView {
                     .callback_tx
                     .send(QuickLauncherCallback::OpenInstallInMain(item.app_id));
             }
-            QuickLaunchKind::DrydockInstalled | QuickLaunchKind::CustomLocal | QuickLaunchKind::StartMenu => {
+            QuickLaunchKind::UnityProject
+            | QuickLaunchKind::DrydockInstalled
+            | QuickLaunchKind::CustomLocal
+            | QuickLaunchKind::StartMenu => {
                 let eng = Arc::clone(&self.engine);
                 let key = item.key;
                 self.tokio.spawn(async move {
@@ -169,21 +172,22 @@ impl Render for QuickLauncherView {
                     .text_center()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("未找到匹配应用（支持中文、全拼、首字母及本机开始菜单软件）"),
+                    .child("未找到匹配应用或 Unity 项目（支持中文、全拼、首字母）"),
             );
         } else {
             for (idx, item) in self.filtered.iter().enumerate() {
                 let selected = idx == self.selected_index;
                 let (badge_text, badge_color) = match item.kind {
-                    QuickLaunchKind::DrydockInstalled => ("Drydock", rgb(0x10b981)),
-                    QuickLaunchKind::CustomLocal => ("自定义", rgb(0x8b5cf6)),
-                    QuickLaunchKind::StartMenu => ("开始菜单", rgb(0x38bdf8)),
-                    QuickLaunchKind::DrydockCatalog => ("未安装", rgb(0xf59e0b)),
+                    QuickLaunchKind::UnityProject => (item.source_label.clone(), rgb(0x2563eb)),
+                    QuickLaunchKind::DrydockInstalled => ("Drydock".to_owned(), rgb(0x10b981)),
+                    QuickLaunchKind::CustomLocal => ("自定义".to_owned(), rgb(0x8b5cf6)),
+                    QuickLaunchKind::StartMenu => ("开始菜单".to_owned(), rgb(0x38bdf8)),
+                    QuickLaunchKind::DrydockCatalog => ("未安装".to_owned(), rgb(0xf59e0b)),
                 };
-                let action_hint = if item.kind == QuickLaunchKind::DrydockCatalog {
-                    "Enter 前往安装"
-                } else {
-                    "Enter 启动"
+                let action_hint = match item.kind {
+                    QuickLaunchKind::DrydockCatalog => "Enter 前往安装",
+                    QuickLaunchKind::UnityProject => "Enter 打开项目",
+                    _ => "Enter 启动",
                 };
 
                 rows = rows.child(
@@ -223,6 +227,11 @@ impl Render for QuickLauncherView {
                                                 .text_color(rgb(0xffffff))
                                                 .child(badge_text),
                                         )
+                                        .when(item.pinned, |el| {
+                                            el.child(
+                                                div().text_xs().text_color(rgb(0xf59e0b)).child("★ 置顶"),
+                                            )
+                                        })
                                         .when(item.launch_count > 0, |el| {
                                             el.child(
                                                 div()

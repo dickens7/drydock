@@ -11,6 +11,7 @@ pub mod pool;
 pub mod relocate;
 pub mod search;
 pub mod state_store;
+pub mod unity_projects;
 pub mod updater;
 
 pub use archive::{compute_file_sha256, extract_archive, verify_file_sha256};
@@ -25,6 +26,11 @@ pub use pool::{DownloadPool, InstallQueue};
 pub use relocate::relocate_installed_app;
 pub use search::{
     PinyinKeys, QuickLaunchItem, QuickLaunchKind, matches_pinyin_query, search_quick_launch, to_pinyin_forms,
+};
+pub use unity_projects::{
+    DiscoveredUnityProject, ResolvedUnityEditor, UnityEditorOrigin, collect_all_local_unity_editors,
+    discover_unity_hub_editors, effective_project_version, guess_unity_version_from_exe_path,
+    is_unity_project_dir, parse_unity_project_version, scan_unity_projects_in_workspace,
 };
 pub use updater::{EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable};
 

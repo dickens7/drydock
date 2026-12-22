@@ -9,12 +9,13 @@ pub enum QuickLaunchKind {
     DrydockCatalog,
     CustomLocal,
     StartMenu,
+    UnityProject,
 }
 
 /// Unified launchable or installable entry displayed in the Quick Launcher (`Alt+Space`).
 #[derive(Debug, Clone)]
 pub struct QuickLaunchItem {
-    /// Stable key used for launch history & tray menu dispatch (`drydock:<id>`, `custom:<id>`, `startmenu:<key>`).
+    /// Stable key used for launch history & tray menu dispatch (`drydock:<id>`, `custom:<id>`, `startmenu:<key>`, `unityproj:<id>`).
     pub key: String,
     pub app_id: String,
     pub name: String,
@@ -22,6 +23,7 @@ pub struct QuickLaunchItem {
     pub category: String,
     pub source_label: String,
     pub kind: QuickLaunchKind,
+    pub pinned: bool,
     pub tags: Vec<String>,
     pub launch_count: u32,
     pub last_launched_ms: i64,
@@ -294,12 +296,14 @@ pub fn search_quick_launch(
             };
 
             let kind_boost = match item.kind {
+                QuickLaunchKind::UnityProject => 200,
                 QuickLaunchKind::DrydockInstalled => 180,
                 QuickLaunchKind::CustomLocal => 150,
                 QuickLaunchKind::StartMenu => 110,
                 QuickLaunchKind::DrydockCatalog => 20,
             };
 
+            let pin_boost = if item.pinned { 600 } else { 0 };
             let freq_boost = (i64::from(item.launch_count) * 45).min(360);
             let recency_boost = if item.last_launched_ms > 0 {
                 // Recent usage pushes top-of-mind apps clearly above never-launched ones.
@@ -309,9 +313,9 @@ pub fn search_quick_launch(
             };
 
             let total = if trimmed.is_empty() {
-                recency_boost * 2 + freq_boost + kind_boost
+                pin_boost + recency_boost * 2 + freq_boost + kind_boost
             } else {
-                text_score * 3 + kind_boost + freq_boost + (recency_boost / 2)
+                text_score * 3 + pin_boost / 3 + kind_boost + freq_boost + (recency_boost / 2)
             };
 
             Some((item.clone(), total))

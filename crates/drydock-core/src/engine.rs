@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
 use drydock_manifest::{
-    AppManifest, Catalog, CatalogAppSummary, CustomLocalApp, DrydockConfig, LaunchRecord, LocalState,
-    MAX_MANIFEST_BYTES, SourceConfig, UiConfig, sanitize_user_path,
+    AppManifest, Catalog, CatalogAppSummary, CustomLocalApp, DrydockConfig, ExternalUnityEditor,
+    LaunchRecord, LocalState, MAX_MANIFEST_BYTES, SourceConfig, UiConfig, UnityProjectConfig,
+    sanitize_user_path,
 };
 use drydock_transport::{CancelFlag, SourceHealth, SourceManager, SourceStatus, Transport};
 use drydock_win::{RecentAppMenuItem, StartMenuApp, open_shell_target, scan_start_menu_apps};
@@ -22,6 +23,10 @@ use crate::pool::{DownloadPool, InstallQueue};
 use crate::relocate::relocate_installed_app;
 use crate::search::{PinyinKeys, QuickLaunchItem, QuickLaunchKind};
 use crate::state_store::{load_config, load_state, save_config, save_state};
+use crate::unity_projects::{
+    ResolvedUnityEditor, collect_all_local_unity_editors, discover_unity_hub_editors,
+    effective_project_version, is_unity_project_dir, scan_unity_projects_in_workspace,
+};
 use crate::updater::{
     EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable, check_for_launcher_update, download_and_apply_update,
 };
@@ -73,6 +78,7 @@ pub struct EngineSnapshot {
     pub catalog_apps: Vec<CatalogAppEntry>,
     pub manifests: BTreeMap<String, AppManifest>,
     pub start_menu_apps: Vec<StartMenuApp>,
+    pub hub_unity_editors: Vec<ResolvedUnityEditor>,
     pub tasks: Vec<TaskInfo>,
     pub update_available: Option<UpdateAvailable>,
     pub last_notice: Option<String>,
@@ -86,7 +92,7 @@ pub struct InstallRequest {
 }
 
 /// High-level asynchronous engine coordinating multi-source catalogs, installers,
-/// local/Start Menu apps, launch history, and race-free task state snapshots.
+/// Unity multi-version projects, local/Start Menu apps, launch history, and race-free task snapshots.
 pub struct Engine {
     layout: PathLayout,
     config: RwLock<DrydockConfig>,
@@ -96,6 +102,7 @@ pub struct Engine {
     catalog_apps: RwLock<Vec<CatalogAppEntry>>,
     manifests: RwLock<BTreeMap<String, AppManifest>>,
     start_menu_apps: RwLock<Vec<StartMenuApp>>,
+    hub_unity_editors: RwLock<Vec<ResolvedUnityEditor>>,
     tasks: StdMutex<Vec<TaskInfo>>,
     cancellations: RwLock<BTreeMap<String, CancelFlag>>,
     update_available: RwLock<Option<UpdateAvailable>>,
@@ -125,6 +132,7 @@ impl Engine {
             catalog_apps: cached_apps.clone(),
             manifests: cached_manifests.clone(),
             start_menu_apps: Vec::new(),
+            hub_unity_editors: Vec::new(),
             tasks: Vec::new(),
             update_available: None,
             last_notice: None,
@@ -140,6 +148,7 @@ impl Engine {
             catalog_apps: RwLock::new(cached_apps),
             manifests: RwLock::new(cached_manifests),
             start_menu_apps: RwLock::new(Vec::new()),
+            hub_unity_editors: RwLock::new(Vec::new()),
             tasks: StdMutex::new(Vec::new()),
             cancellations: RwLock::new(BTreeMap::new()),
             update_available: RwLock::new(None),
@@ -173,6 +182,7 @@ impl Engine {
             catalog_apps: self.catalog_apps.read().await.clone(),
             manifests: self.manifests.read().await.clone(),
             start_menu_apps: self.start_menu_apps.read().await.clone(),
+            hub_unity_editors: self.hub_unity_editors.read().await.clone(),
             tasks,
             update_available: self.update_available.read().await.clone(),
             last_notice: self.last_notice.read().await.clone(),
@@ -182,6 +192,15 @@ impl Engine {
 
     pub async fn set_notice(&self, msg: Option<String>) {
         *self.last_notice.write().await = msg;
+        self.publish_snapshot().await;
+    }
+
+    /// Scans local Windows Unity Hub directories for already-installed Unity Editors.
+    pub async fn refresh_unity_editors(&self) {
+        let discovered = tokio::task::spawn_blocking(discover_unity_hub_editors)
+            .await
+            .unwrap_or_default();
+        *self.hub_unity_editors.write().await = discovered;
         self.publish_snapshot().await;
     }
 
@@ -741,12 +760,196 @@ impl Engine {
         Ok(())
     }
 
-    /// Dispatches a unified Quick Launcher / tray menu key (`drydock:<id>`, `custom:<id>`, `startmenu:<id>`).
+    pub async fn toggle_hide_start_menu_app(&self, sm_id: &str) -> Result<(), CoreError> {
+        let mut cfg = self.config.read().await.clone();
+        if let Some(pos) = cfg.hidden_start_menu_ids.iter().position(|id| id == sm_id) {
+            cfg.hidden_start_menu_ids.remove(pos);
+        } else {
+            cfg.hidden_start_menu_ids.push(sm_id.to_owned());
+        }
+        self.update_config(cfg).await
+    }
+
+    pub async fn toggle_pin_quick_key(&self, key: &str) -> Result<(), CoreError> {
+        let mut cfg = self.config.read().await.clone();
+        if let Some(pos) = cfg.pinned_quick_keys.iter().position(|k| k == key) {
+            cfg.pinned_quick_keys.remove(pos);
+        } else {
+            cfg.pinned_quick_keys.push(key.to_owned());
+        }
+        self.update_config(cfg).await
+    }
+
+    pub async fn add_unity_project(&self, project_dir: &Path) -> Result<UnityProjectConfig, CoreError> {
+        let clean = PathBuf::from(sanitize_user_path(&project_dir.to_string_lossy()));
+        if !is_unity_project_dir(&clean) {
+            return Err(CoreError::InstallFailed(format!(
+                "`{}` 不是有效的 Unity 项目目录（缺少 ProjectSettings/ProjectVersion.txt）",
+                clean.display()
+            )));
+        }
+        let path_str = clean.display().to_string();
+        let name = clean
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path_str.clone());
+
+        let mut cfg = self.config.read().await.clone();
+        if let Some(existing) = cfg
+            .unity_projects
+            .iter()
+            .find(|p| p.path.eq_ignore_ascii_case(&path_str))
+            .cloned()
+        {
+            return Ok(existing);
+        }
+
+        let entry = UnityProjectConfig {
+            id: format!("uproj-{}", Utc::now().timestamp_millis()),
+            name,
+            path: path_str,
+            preferred_editor_version: None,
+            extra_args: Vec::new(),
+            notes: String::new(),
+            tags: vec!["unity".to_owned()],
+        };
+        cfg.unity_projects.push(entry.clone());
+        self.update_config(cfg).await?;
+        Ok(entry)
+    }
+
+    pub async fn import_unity_workspace(&self, workspace_dir: &Path) -> Result<usize, CoreError> {
+        let root = PathBuf::from(sanitize_user_path(&workspace_dir.to_string_lossy()));
+        let discovered = tokio::task::spawn_blocking(move || scan_unity_projects_in_workspace(&root))
+            .await
+            .unwrap_or_default();
+
+        let mut cfg = self.config.read().await.clone();
+        let mut added = 0usize;
+        let base_ts = Utc::now().timestamp_millis();
+        for (idx, item) in discovered.into_iter().enumerate() {
+            let path_str = item.path.display().to_string();
+            if cfg
+                .unity_projects
+                .iter()
+                .any(|p| p.path.eq_ignore_ascii_case(&path_str))
+            {
+                continue;
+            }
+            cfg.unity_projects.push(UnityProjectConfig {
+                id: format!("uproj-{}-{idx}", base_ts),
+                name: item.name,
+                path: path_str,
+                preferred_editor_version: None,
+                extra_args: Vec::new(),
+                notes: String::new(),
+                tags: vec!["unity".to_owned()],
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.update_config(cfg).await?;
+        }
+        Ok(added)
+    }
+
+    pub async fn update_unity_project(&self, mut updated: UnityProjectConfig) -> Result<(), CoreError> {
+        updated.path = sanitize_user_path(&updated.path);
+        updated.preferred_editor_version = updated
+            .preferred_editor_version
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mut cfg = self.config.read().await.clone();
+        if let Some(slot) = cfg.unity_projects.iter_mut().find(|p| p.id == updated.id) {
+            *slot = updated;
+        } else {
+            cfg.unity_projects.push(updated);
+        }
+        self.update_config(cfg).await
+    }
+
+    pub async fn remove_unity_project(&self, project_id: &str) -> Result<(), CoreError> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.unity_projects.retain(|p| p.id != project_id);
+        self.update_config(cfg).await
+    }
+
+    pub async fn add_external_unity_editor(
+        &self,
+        version: String,
+        exe_path: String,
+    ) -> Result<(), CoreError> {
+        let version = version.trim().to_owned();
+        let exe_path = sanitize_user_path(&exe_path);
+        if version.is_empty() || exe_path.is_empty() {
+            return Err(CoreError::InstallFailed(
+                "请填写 Unity 版本号和 Unity.exe 路径".into(),
+            ));
+        }
+        let mut cfg = self.config.read().await.clone();
+        if let Some(existing) = cfg
+            .external_unity_editors
+            .iter_mut()
+            .find(|e| e.version == version)
+        {
+            existing.exe_path = exe_path;
+        } else {
+            cfg.external_unity_editors
+                .push(ExternalUnityEditor { version, exe_path });
+        }
+        self.update_config(cfg).await
+    }
+
+    pub async fn remove_external_unity_editor(&self, version: &str) -> Result<(), CoreError> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.external_unity_editors.retain(|e| e.version != version);
+        self.update_config(cfg).await
+    }
+
+    pub async fn open_unity_project(&self, project_id: &str) -> Result<(), CoreError> {
+        let (project, editors) = {
+            let cfg = self.config.read().await;
+            let state = self.state.read().await;
+            let hub = self.hub_unity_editors.read().await;
+            let project = cfg
+                .unity_projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .cloned()
+                .ok_or_else(|| CoreError::NotInstalled(project_id.to_owned()))?;
+            let editors = collect_all_local_unity_editors(&cfg, &state, &self.layout, &hub);
+            (project, editors)
+        };
+
+        let wanted_ver = effective_project_version(&project).ok_or_else(|| {
+            CoreError::InstallFailed(format!(
+                "无法读取 `{}` 的 ProjectVersion.txt，请在 `···` 中手动指定 Unity 版本",
+                project.name
+            ))
+        })?;
+
+        let editor = editors.iter().find(|e| e.version == wanted_ver).ok_or_else(|| {
+            CoreError::InstallFailed(format!(
+                "本机未找到 Unity {wanted_ver}，请先从分发源安装或添加已有 Unity.exe"
+            ))
+        })?;
+
+        let mut args = vec!["-projectPath".to_owned(), project.path.clone()];
+        args.extend(project.extra_args.clone());
+        open_shell_target(&editor.exe_path, &args, Some(Path::new(&project.path)))?;
+        self.record_launch_key(&format!("unityproj:{project_id}")).await;
+        Ok(())
+    }
+
+    /// Dispatches a unified Quick Launcher / tray menu key
+    /// (`drydock:<id>`, `custom:<id>`, `startmenu:<id>`, `unityproj:<id>`).
     pub async fn launch_quick_key(&self, key: &str) -> Result<(), CoreError> {
         if let Some(id) = key.strip_prefix("drydock:") {
             self.launch_app(id).await
         } else if let Some(id) = key.strip_prefix("custom:") {
             self.launch_custom_app(id).await
+        } else if let Some(id) = key.strip_prefix("unityproj:") {
+            self.open_unity_project(id).await
         } else if key.starts_with("startmenu:") {
             self.launch_start_menu_app(key).await
         } else {
@@ -826,10 +1029,73 @@ impl Engine {
     }
 }
 
-/// Builds the unified searchable Quick Launcher item list (Drydock installed + custom local
-/// `.exe` apps + Windows Start Menu shortcuts + uninstalled catalog apps) with Pinyin keys.
+/// Builds the unified searchable Quick Launcher item list (Unity projects, Drydock installed apps,
+/// custom local `.exe` apps, non-hidden Windows Start Menu shortcuts, and uninstalled catalog apps)
+/// with Pinyin keys and pin status.
 pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) -> Vec<QuickLaunchItem> {
+    let pinned_set: BTreeSet<&str> = snapshot
+        .config
+        .pinned_quick_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let hidden_sm: BTreeSet<&str> = snapshot
+        .config
+        .hidden_start_menu_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+
     let mut items = Vec::new();
+    append_unity_project_quick_items(snapshot, &pinned_set, &mut items);
+    append_drydock_quick_items(snapshot, layout, &pinned_set, &mut items);
+    append_custom_and_start_menu_items(snapshot, &pinned_set, &hidden_sm, &mut items);
+    items
+}
+
+fn append_unity_project_quick_items(
+    snapshot: &EngineSnapshot,
+    pinned_set: &BTreeSet<&str>,
+    items: &mut Vec<QuickLaunchItem>,
+) {
+    for proj in &snapshot.config.unity_projects {
+        let key = format!("unityproj:{}", proj.id);
+        let hist = snapshot.state.launch_history.get(&key);
+        let ver = effective_project_version(proj).unwrap_or_else(|| "未知版本".to_owned());
+        let source_label = format!("Unity {ver}");
+        let subtitle = if proj.notes.trim().is_empty() {
+            format!("Unity {ver} · {}", proj.path)
+        } else {
+            format!("Unity {ver} · {} · {}", proj.notes, proj.path)
+        };
+        let mut extras: Vec<&str> = vec!["unity", &ver, &proj.path, &proj.notes];
+        for t in &proj.tags {
+            extras.push(t.as_str());
+        }
+        items.push(QuickLaunchItem {
+            pinned: pinned_set.contains(key.as_str()),
+            key,
+            app_id: proj.id.clone(),
+            name: proj.name.clone(),
+            subtitle,
+            category: "Unity 项目".to_owned(),
+            source_label,
+            kind: QuickLaunchKind::UnityProject,
+            tags: proj.tags.clone(),
+            launch_count: hist.map_or(0, |h| h.launch_count),
+            last_launched_ms: hist.map_or(0, |h| h.last_launched_at.timestamp_millis()),
+            open_dir_path: Some(PathBuf::from(&proj.path)),
+            search_keys: PinyinKeys::build(&proj.name, &extras),
+        });
+    }
+}
+
+fn append_drydock_quick_items(
+    snapshot: &EngineSnapshot,
+    layout: &PathLayout,
+    pinned_set: &BTreeSet<&str>,
+    items: &mut Vec<QuickLaunchItem>,
+) {
     let mut seen_drydock: BTreeSet<String> = BTreeSet::new();
 
     for entry in &snapshot.catalog_apps {
@@ -860,6 +1126,7 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
         }
 
         items.push(QuickLaunchItem {
+            pinned: pinned_set.contains(key.as_str()),
             key,
             app_id: app.id.clone(),
             name: app.name.clone(),
@@ -875,7 +1142,6 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
         });
     }
 
-    // Offline / installed apps not currently present in any online catalog
     for (id, inst) in &snapshot.state.installed {
         if seen_drydock.contains(id) {
             continue;
@@ -890,6 +1156,7 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
             .unwrap_or_else(|| id.clone());
         let extras = [id.as_str(), "offline", "离线"];
         items.push(QuickLaunchItem {
+            pinned: pinned_set.contains(key.as_str()),
             key,
             app_id: id.clone(),
             name: name.clone(),
@@ -904,8 +1171,14 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
             search_keys: PinyinKeys::build(&name, &extras),
         });
     }
+}
 
-    // User-added custom local executables
+fn append_custom_and_start_menu_items(
+    snapshot: &EngineSnapshot,
+    pinned_set: &BTreeSet<&str>,
+    hidden_sm: &BTreeSet<&str>,
+    items: &mut Vec<QuickLaunchItem>,
+) {
     for custom in &snapshot.config.custom_apps {
         let key = format!("custom:{}", custom.id);
         let hist = snapshot.state.launch_history.get(&key);
@@ -916,6 +1189,7 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
             extras.push(t.as_str());
         }
         items.push(QuickLaunchItem {
+            pinned: pinned_set.contains(key.as_str()),
             key,
             app_id: custom.id.clone(),
             name: custom.name.clone(),
@@ -931,12 +1205,15 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
         });
     }
 
-    // Windows Start Menu shortcuts
     for sm in &snapshot.start_menu_apps {
+        if hidden_sm.contains(sm.id.as_str()) {
+            continue;
+        }
         let hist = snapshot.state.launch_history.get(&sm.id);
         let open_dir = sm.shortcut_path.parent().map(Path::to_path_buf);
         let extras = [sm.folder_category.as_str(), "开始菜单", "startmenu"];
         items.push(QuickLaunchItem {
+            pinned: pinned_set.contains(sm.id.as_str()),
             key: sm.id.clone(),
             app_id: sm.id.clone(),
             name: sm.name.clone(),
@@ -951,18 +1228,19 @@ pub fn build_quick_launch_items(snapshot: &EngineSnapshot, layout: &PathLayout) 
             search_keys: PinyinKeys::build(&sm.name, &extras),
         });
     }
-
-    items
 }
 
-/// Returns up to 6 most recently launched apps for the Windows system tray context menu.
+/// Returns up to 6 most recently launched apps/projects for the Windows system tray context menu.
 pub fn build_recent_menu_items(snapshot: &EngineSnapshot, layout: &PathLayout) -> Vec<RecentAppMenuItem> {
     let mut items = build_quick_launch_items(snapshot, layout);
     items.retain(|i| {
         i.last_launched_ms > 0
             && matches!(
                 i.kind,
-                QuickLaunchKind::DrydockInstalled | QuickLaunchKind::CustomLocal | QuickLaunchKind::StartMenu
+                QuickLaunchKind::UnityProject
+                    | QuickLaunchKind::DrydockInstalled
+                    | QuickLaunchKind::CustomLocal
+                    | QuickLaunchKind::StartMenu
             )
     });
     items.sort_by_key(|a| std::cmp::Reverse(a.last_launched_ms));
@@ -971,7 +1249,11 @@ pub fn build_recent_menu_items(snapshot: &EngineSnapshot, layout: &PathLayout) -
         .take(6)
         .map(|i| RecentAppMenuItem {
             key: i.key,
-            label: format!("启动 {}", i.name),
+            label: if i.kind == QuickLaunchKind::UnityProject {
+                format!("打开 Unity 项目: {}", i.name)
+            } else {
+                format!("启动 {}", i.name)
+            },
         })
         .collect()
 }

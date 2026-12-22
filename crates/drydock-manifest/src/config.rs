@@ -145,6 +145,29 @@ fn default_custom_category() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityProjectConfig {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    /// Optional explicit Unity version override (when unset, uses `ProjectSettings/ProjectVersion.txt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_editor_version: Option<String>,
+    /// Extra command-line arguments passed to `Unity.exe` (e.g. `["-buildTarget", "Android"]`).
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalUnityEditor {
+    pub version: String,
+    pub exe_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrydockConfig {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -160,6 +183,14 @@ pub struct DrydockConfig {
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub custom_apps: Vec<CustomLocalApp>,
+    #[serde(default)]
+    pub hidden_start_menu_ids: Vec<String>,
+    #[serde(default)]
+    pub pinned_quick_keys: Vec<String>,
+    #[serde(default)]
+    pub unity_projects: Vec<UnityProjectConfig>,
+    #[serde(default)]
+    pub external_unity_editors: Vec<ExternalUnityEditor>,
 }
 
 fn default_schema_version() -> u32 {
@@ -176,6 +207,10 @@ impl Default for DrydockConfig {
             ui: UiConfig::default(),
             sources: Vec::new(),
             custom_apps: Vec::new(),
+            hidden_start_menu_ids: Vec::new(),
+            pinned_quick_keys: Vec::new(),
+            unity_projects: Vec::new(),
+            external_unity_editors: Vec::new(),
         }
     }
 }

@@ -7,7 +7,7 @@ use drydock_core::packager::{
     pack_unity,
 };
 use drydock_manifest::sanitize_user_path;
-use drydock_win::{pick_file, pick_folder};
+use drydock_win::{pick_file_async, pick_folder_async};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -215,31 +215,37 @@ impl PackagerView {
                 p.parent().map(std::path::Path::to_path_buf)
             }
         };
-        let picked = if spec.folder {
-            pick_folder(spec.title, initial_dir.as_deref())
+        let rx = if spec.folder {
+            pick_folder_async(spec.title, initial_dir)
         } else {
-            pick_file(spec.title, spec.filter_name, spec.exts, initial_dir.as_deref())
+            pick_file_async(spec.title, spec.filter_name, spec.exts, initial_dir)
         };
-        if let Some(path) = picked {
-            let text = path.display().to_string();
-            target.update(cx, |state, cx| {
-                state.set_value(text, window, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Some(path)) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                let text = path.display().to_string();
+                target.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                });
+                if target == view.p_input
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                {
+                    let slug = slugify_id(stem);
+                    if view.p_id.read(cx).value().trim().is_empty() && !slug.is_empty() {
+                        view.p_id.update(cx, |s, cx| s.set_value(slug, window, cx));
+                    }
+                    if view.p_name.read(cx).value().trim().is_empty() {
+                        view.p_name
+                            .update(cx, |s, cx| s.set_value(stem.to_owned(), window, cx));
+                    }
+                }
+                cx.notify();
             });
-            // Auto-fill ID & Name from filename when selecting portable input if empty
-            if target == self.p_input
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
-                let slug = slugify_id(stem);
-                if self.p_id.read(cx).value().trim().is_empty() && !slug.is_empty() {
-                    self.p_id.update(cx, |s, cx| s.set_value(slug, window, cx));
-                }
-                if self.p_name.read(cx).value().trim().is_empty() {
-                    self.p_name
-                        .update(cx, |s, cx| s.set_value(stem.to_owned(), window, cx));
-                }
-            }
-            cx.notify();
-        }
+        })
+        .detach();
     }
 
     fn submit_portable(&mut self, cx: &mut Context<Self>) {

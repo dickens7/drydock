@@ -20,8 +20,8 @@ pub use app::{
 };
 pub use catalog::{AppKind, Catalog, CatalogAppSummary, LauncherPointer};
 pub use config::{
-    CustomLocalApp, DownloadsConfig, DrydockConfig, PathsConfig, SourceConfig, SourceKind, ThemePreference,
-    UiConfig, UpdateConfig,
+    CustomLocalApp, DownloadsConfig, DrydockConfig, ExternalUnityEditor, PathsConfig, SourceConfig,
+    SourceKind, ThemePreference, UiConfig, UnityProjectConfig, UpdateConfig,
 };
 pub use error::ManifestError;
 pub use launcher::{ChannelRelease, LauncherManifest, PlatformBundle, SignedArtifact};

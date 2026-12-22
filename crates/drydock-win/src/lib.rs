@@ -16,7 +16,7 @@ pub mod start_menu;
 pub mod window_ops;
 
 pub use desktop::{DesktopEvent, DesktopService, RecentAppMenuItem};
-pub use dialogs::{pick_file, pick_folder};
+pub use dialogs::{pick_file, pick_file_async, pick_folder, pick_folder_async};
 pub use elevation::{
     BatchExecutionReport, ElevatedBatchPlan, ElevatedStep, ElevatedStepKind, StepOutcome, run_elevated_batch,
 };
