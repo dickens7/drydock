@@ -19,6 +19,7 @@ fn backup_path_for(path: &Path) -> PathBuf {
 pub fn apply_self_update<F>(
     new_launcher: &Path,
     new_helper: Option<&Path>,
+    extra_relaunch_args: &[String],
     release_single_instance: F,
 ) -> Result<(), WinError>
 where
@@ -97,9 +98,10 @@ where
 
     // 5. Spawn new launcher to take over and clean up `.old` backups once we exit.
     let pid = std::process::id().to_string();
-    let spawn_res = Command::new(&current_exe)
-        .args(["--cleanup-old", "--wait-pid", &pid])
-        .spawn();
+    let mut cmd = Command::new(&current_exe);
+    cmd.args(["--cleanup-old", "--wait-pid", &pid]);
+    cmd.args(extra_relaunch_args);
+    let spawn_res = cmd.spawn();
 
     if let Err(e) = spawn_res {
         let _ = fs::remove_file(&current_exe);

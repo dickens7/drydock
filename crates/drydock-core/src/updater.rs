@@ -181,7 +181,16 @@ where
         None
     };
 
-    apply_self_update(&new_launcher, new_helper.as_deref(), release_single_instance)?;
+    let extra_args = match layout.portable_root() {
+        Some(root) => vec!["--root".to_owned(), root.display().to_string()],
+        None => Vec::new(),
+    };
+    apply_self_update(
+        &new_launcher,
+        new_helper.as_deref(),
+        &extra_args,
+        release_single_instance,
+    )?;
     Ok(())
 }
 

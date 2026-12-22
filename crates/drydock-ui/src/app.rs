@@ -559,29 +559,50 @@ impl DrydockApp {
 
     fn render_catalog_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search_query.to_ascii_lowercase();
-        let apps: Vec<CatalogAppSummary> = self
+        let mut apps: Vec<CatalogAppSummary> = self
             .snapshot
             .catalog
             .as_ref()
-            .map(|c| {
-                c.apps
-                    .iter()
-                    .filter(|a| match self.active_tab {
-                        NavTab::Unity => a.kind == AppKind::UnityEditor,
-                        NavTab::Tools => a.kind != AppKind::UnityEditor,
-                        _ => true,
-                    })
-                    .filter(|a| {
-                        query.is_empty()
-                            || a.name.to_ascii_lowercase().contains(&query)
-                            || a.id.to_ascii_lowercase().contains(&query)
-                            || a.summary.to_ascii_lowercase().contains(&query)
-                            || a.tags.iter().any(|t| t.to_ascii_lowercase().contains(&query))
-                    })
-                    .cloned()
-                    .collect()
-            })
+            .map(|c| c.apps.clone())
             .unwrap_or_default();
+
+        // Ensure locally installed apps remain visible and launchable even when offline or unauthenticated.
+        for (id, entry) in &self.snapshot.state.installed {
+            if !apps.iter().any(|a| &a.id == id) {
+                apps.push(CatalogAppSummary {
+                    id: id.clone(),
+                    name: id.clone(),
+                    kind: entry.kind,
+                    category: if entry.kind == AppKind::UnityEditor {
+                        "Engine".to_owned()
+                    } else {
+                        "Tools".to_owned()
+                    },
+                    latest_version: entry.version.clone(),
+                    summary: "本地已安装（离线可用）".to_owned(),
+                    icon: None,
+                    manifest: String::new(),
+                    manifest_sha256: None,
+                    tags: vec!["local".to_owned()],
+                });
+            }
+        }
+
+        let apps: Vec<CatalogAppSummary> = apps
+            .into_iter()
+            .filter(|a| match self.active_tab {
+                NavTab::Unity => a.kind == AppKind::UnityEditor,
+                NavTab::Tools => a.kind != AppKind::UnityEditor,
+                _ => true,
+            })
+            .filter(|a| {
+                query.is_empty()
+                    || a.name.to_ascii_lowercase().contains(&query)
+                    || a.id.to_ascii_lowercase().contains(&query)
+                    || a.summary.to_ascii_lowercase().contains(&query)
+                    || a.tags.iter().any(|t| t.to_ascii_lowercase().contains(&query))
+            })
+            .collect();
 
         let mut list = v_flex().w_full().gap_3();
         if apps.is_empty() {
@@ -640,16 +661,13 @@ impl DrydockApp {
         let has_update = installed.is_some_and(|i| i.version != app.latest_version);
         let badge = kind_badge(app.kind, manifest_format);
 
-        let install_path_text = installed.map(|i| {
-            format!(
-                "已装 v{} · {}",
-                i.version,
-                self.engine.layout().resolve_stored_path(&i.install_dir).display()
-            )
-        });
+        let install_dir = installed.map(|i| self.engine.layout().resolve_stored_path(&i.install_dir));
+        let install_path_text = installed
+            .zip(install_dir.as_ref())
+            .map(|(i, dir)| format!("已装 v{} · {}", i.version, dir.display()));
 
         let mut actions = h_flex().gap_2().items_center();
-        if installed.is_some() {
+        if let Some(dir) = install_dir {
             let launch_id = app.id.clone();
             actions = actions.child(
                 Button::new(SharedString::from(format!("launch-{}", app.id)))
@@ -672,6 +690,15 @@ impl DrydockApp {
                         })),
                 );
             }
+            actions = actions.child(
+                Button::new(SharedString::from(format!("open-dir-{}", app.id)))
+                    .outline()
+                    .small()
+                    .label("打开目录")
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        open_folder_in_file_manager(&dir);
+                    })),
+            );
             let uninstall_id = app.id.clone();
             actions = actions.child(
                 Button::new(SharedString::from(format!("uninstall-{}", app.id)))
@@ -750,7 +777,7 @@ impl DrydockApp {
             _ => None,
         };
 
-        let mut total_bytes: u64 = match self.snapshot.manifests.get(&dlg.app_id) {
+        let total_bytes: u64 = match self.snapshot.manifests.get(&dlg.app_id) {
             Some(AppManifest::UnityEditor(u)) => {
                 let mut sum = u.base.artifact.size;
                 for m in &u.modules {
@@ -764,9 +791,6 @@ impl DrydockApp {
             Some(AppManifest::Installer(n)) => n.install.artifact.size,
             None => 0,
         };
-        if total_bytes == 0 {
-            total_bytes = 0;
-        }
 
         let mut modules_section = v_flex().w_full().gap_2();
         if let Some(unity) = unity_manifest
@@ -1223,6 +1247,15 @@ fn chrono_millis() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+fn open_folder_in_file_manager(dir: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
 }
 
 impl Render for DrydockApp {

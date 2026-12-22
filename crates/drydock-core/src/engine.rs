@@ -91,12 +91,14 @@ impl Engine {
         let statuses = source_mgr.statuses();
         let download_pool = DownloadPool::new(config.downloads.max_concurrent);
 
+        let (cached_catalog, cached_manifests) = load_cached_catalog(&layout);
+
         let initial_snapshot = EngineSnapshot {
             config: config.clone(),
             state: state.clone(),
             sources: statuses,
-            catalog: None,
-            manifests: BTreeMap::new(),
+            catalog: cached_catalog.clone(),
+            manifests: cached_manifests.clone(),
             tasks: Vec::new(),
             update_available: None,
             last_notice: None,
@@ -108,8 +110,8 @@ impl Engine {
             config: RwLock::new(config),
             state: RwLock::new(state),
             sources: RwLock::new(source_mgr),
-            catalog: RwLock::new(None),
-            manifests: RwLock::new(BTreeMap::new()),
+            catalog: RwLock::new(cached_catalog),
+            manifests: RwLock::new(cached_manifests),
             tasks: RwLock::new(Vec::new()),
             cancellations: RwLock::new(BTreeMap::new()),
             update_available: RwLock::new(None),
@@ -169,7 +171,8 @@ impl Engine {
             &catalog_bytes,
         );
 
-        let loaded_manifests = Self::load_app_manifests(&transport, &catalog).await;
+        let loaded_manifests =
+            Self::load_app_manifests(&transport, &catalog, &self.layout.manifests_cache_dir()).await;
         self.maybe_check_self_update(&transport, &catalog).await;
 
         *self.catalog.write().await = Some(catalog);
@@ -195,12 +198,14 @@ impl Engine {
     async fn load_app_manifests(
         transport: &Arc<dyn Transport>,
         catalog: &Catalog,
+        cache_dir: &Path,
     ) -> BTreeMap<String, AppManifest> {
         let mut loaded = BTreeMap::new();
         for summary in &catalog.apps {
             if let Ok(bytes) = transport.read_bytes(&summary.manifest, MAX_MANIFEST_BYTES).await
                 && let Ok(parsed) = AppManifest::from_json_bytes(&bytes)
             {
+                let _ = std::fs::write(cache_dir.join(format!("{}.json", summary.id)), &bytes);
                 loaded.insert(summary.id.clone(), parsed);
             }
         }
@@ -357,10 +362,28 @@ impl Engine {
 
         let engine_weak = Arc::downgrade(self);
         let tid_cb = task_id.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+        let last_emit = Arc::new(std::sync::Mutex::new(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+        ));
         let on_phase: Arc<PhaseCallback> = Arc::new(move |phase: InstallPhase| {
+            if let InstallPhase::Downloading {
+                downloaded, total, ..
+            } = &phase
+            {
+                let finished = total.is_some_and(|t| *downloaded >= t);
+                if !finished && let Ok(mut guard) = last_emit.lock() {
+                    if guard.elapsed() < std::time::Duration::from_millis(100) {
+                        return;
+                    }
+                    *guard = std::time::Instant::now();
+                }
+            }
             if let Some(eng) = engine_weak.upgrade() {
                 let tid = tid_cb.clone();
-                tokio::spawn(async move {
+                rt_handle.spawn(async move {
                     eng.update_task_phase(&tid, phase).await;
                 });
             }
@@ -508,4 +531,23 @@ impl Engine {
         drop(tasks);
         self.publish_snapshot().await;
     }
+}
+
+fn load_cached_catalog(layout: &PathLayout) -> (Option<Catalog>, BTreeMap<String, AppManifest>) {
+    let cache_dir = layout.manifests_cache_dir();
+    let catalog = std::fs::read(cache_dir.join("catalog.json"))
+        .ok()
+        .and_then(|bytes| Catalog::from_json_bytes(&bytes).ok());
+
+    let mut manifests = BTreeMap::new();
+    if let Some(cat) = &catalog {
+        for app in &cat.apps {
+            if let Ok(bytes) = std::fs::read(cache_dir.join(format!("{}.json", app.id)))
+                && let Ok(parsed) = AppManifest::from_json_bytes(&bytes)
+            {
+                manifests.insert(app.id.clone(), parsed);
+            }
+        }
+    }
+    (catalog, manifests)
 }
