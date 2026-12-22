@@ -169,8 +169,35 @@ impl PathLayout {
         Ok(())
     }
 
-    /// Validates that installing `app_id` into `target` will not nest inside another
-    /// managed application's folder (nor swallow another managed app inside `target`).
+    /// Returns `Some(reason)` if `target` is a protected system/Drydock directory that must
+    /// never be used directly as an individual application's exclusive install directory
+    /// (nor deleted recursively during uninstall).
+    pub fn is_protected_dir(&self, target: &Path) -> Option<&'static str> {
+        let norm = normalize_for_compare(target);
+        if norm.parent().is_none() {
+            return Some("不能直接安装在磁盘根目录，请指定子文件夹");
+        }
+        let norm_data = normalize_for_compare(self.data_dir());
+        if norm == norm_data || norm.starts_with(&norm_data) || norm_data.starts_with(&norm) {
+            return Some("不能安装在 Drydock 数据目录内（或覆盖数据目录）");
+        }
+        let norm_base = normalize_for_compare(self.base_root());
+        if norm == norm_base {
+            return Some("不能直接安装在 Drydock 根目录，请安装在子目录（如 apps/<应用名>）");
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            let norm_exe = normalize_for_compare(exe_dir);
+            if norm == norm_exe || norm_exe.starts_with(&norm) {
+                return Some("不能直接安装在 Drydock 程序所在目录，请选择独立子文件夹");
+            }
+        }
+        None
+    }
+
+    /// Validates that installing `app_id` into `target` will not collide with Drydock's own
+    /// directories nor nest inside another managed application's folder.
     pub fn validate_install_target(
         &self,
         app_id: &str,
@@ -180,22 +207,32 @@ impl PathLayout {
         if target.as_os_str().is_empty() {
             return Err(CoreError::InvalidInstallDir {
                 target: String::new(),
-                reason: "install path cannot be empty".into(),
+                reason: "安装路径不能为空".into(),
             });
         }
         if !target.is_absolute() {
             return Err(CoreError::InvalidInstallDir {
                 target: target.display().to_string(),
-                reason: "install path must be absolute".into(),
+                reason: "安装路径必须是绝对路径".into(),
+            });
+        }
+        if let Some(reason) = self.is_protected_dir(target) {
+            return Err(CoreError::InvalidInstallDir {
+                target: target.display().to_string(),
+                reason: reason.into(),
             });
         }
 
-        let norm_target = normalize_lexically(target);
+        let norm_target = normalize_for_compare(target);
         for (other_id, entry) in &state.installed {
             if other_id == app_id {
                 continue;
             }
-            let other_dir = normalize_lexically(&self.resolve_stored_path(&entry.install_dir));
+            let other_raw = self.resolve_stored_path(&entry.install_dir);
+            if self.is_protected_dir(&other_raw).is_some() {
+                continue;
+            }
+            let other_dir = normalize_for_compare(&other_raw);
             if norm_target == other_dir
                 || norm_target.starts_with(&other_dir)
                 || other_dir.starts_with(&norm_target)
@@ -203,8 +240,8 @@ impl PathLayout {
                 return Err(CoreError::InvalidInstallDir {
                     target: target.display().to_string(),
                     reason: format!(
-                        "conflicts with managed app `{other_id}` installed at `{}`",
-                        other_dir.display()
+                        "与已管理应用 `{other_id}` 的目录 `{}` 冲突或存在嵌套",
+                        other_raw.display()
                     ),
                 });
             }
@@ -226,6 +263,15 @@ fn normalize_lexically(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    let lex = normalize_lexically(path);
+    if cfg!(windows) {
+        PathBuf::from(lex.to_string_lossy().to_ascii_lowercase())
+    } else {
+        lex
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +325,32 @@ mod tests {
             layout
                 .validate_install_target("new-app", &sibling, &state)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn blocks_installing_into_protected_drydock_dirs() {
+        let root = std::env::temp_dir().join("drydock-protected-test");
+        let layout = PathLayout::portable(root.clone());
+        let state = LocalState::default();
+
+        // Reject portable base root directly
+        assert!(layout.is_protected_dir(&root).is_some());
+        assert!(layout.validate_install_target("some-app", &root, &state).is_err());
+
+        // Reject data_dir and subdirectories inside data_dir
+        assert!(layout.is_protected_dir(&root.join("data")).is_some());
+        assert!(
+            layout
+                .is_protected_dir(&root.join("data").join("cache"))
+                .is_some()
+        );
+
+        // Allow dedicated subdirectory under apps/
+        assert!(
+            layout
+                .is_protected_dir(&root.join("apps").join("my-tool"))
+                .is_none()
         );
     }
 }

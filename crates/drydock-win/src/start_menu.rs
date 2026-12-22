@@ -65,6 +65,14 @@ fn walk_start_menu_dir(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap
             continue;
         };
         if ft.is_dir() {
+            if depth == 0
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Drydock"))
+            {
+                continue;
+            }
             walk_start_menu_dir(root, &path, depth + 1, out);
             continue;
         }

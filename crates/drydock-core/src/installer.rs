@@ -748,21 +748,35 @@ pub fn launch_installed_app(
         )));
     }
 
+    let mut all_args: Vec<String> = Vec::new();
+    let mut has_custom_env = false;
     let mut cmd = Command::new(&exe_path);
     cmd.current_dir(&install_dir);
 
     if let Some(AppManifest::Portable(p)) = manifest {
+        all_args.extend(p.default_args.clone());
+        has_custom_env = !p.env.is_empty();
         cmd.args(&p.default_args);
         for (k, v) in &p.env {
             cmd.env(k, v);
         }
     }
+    all_args.extend_from_slice(extra_args);
     cmd.args(extra_args);
-    cmd.spawn()?;
-    Ok(())
+
+    match cmd.spawn() {
+        Ok(_) => Ok(()),
+        Err(err) if cfg!(windows) && !has_custom_env && err.raw_os_error() == Some(740) => {
+            drydock_win::open_shell_target(&exe_path, &all_args, Some(&install_dir))?;
+            Ok(())
+        }
+        Err(err) => Err(CoreError::io_path("启动应用", &exe_path, err)),
+    }
 }
 
 /// Removes an installed portable or Unity Editor directory safely and deletes its state record.
+/// If a legacy entry points directly to a protected directory (such as `drydock.exe`'s own folder),
+/// only removes the app's own entrypoint executable instead of wiping the shared directory.
 pub fn uninstall_app(app_id: &str, state: &mut LocalState, layout: &PathLayout) -> Result<(), CoreError> {
     let entry = state
         .installed
@@ -771,8 +785,26 @@ pub fn uninstall_app(app_id: &str, state: &mut LocalState, layout: &PathLayout) 
 
     if entry.kind != AppKind::Installer {
         let dir = layout.resolve_stored_path(&entry.install_dir);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+        if layout.is_protected_dir(&dir).is_some() {
+            if let Some(rel) = &entry.entrypoint_rel {
+                let fname_lower = Path::new(rel)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_drydock_bin = matches!(
+                    fname_lower.as_str(),
+                    "drydock.exe" | "drydock-helper.exe" | "drydock-pack.exe" | "drydock"
+                );
+                if !is_drydock_bin {
+                    let target_exe = dir.join(rel);
+                    if target_exe.is_file() {
+                        fs::remove_file(&target_exe)
+                            .map_err(|e| CoreError::io_path("删除应用可执行文件", &target_exe, e))?;
+                    }
+                }
+            }
+        } else if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| CoreError::io_path("卸载删除应用目录", &dir, e))?;
         }
     }
     state.installed.remove(app_id);

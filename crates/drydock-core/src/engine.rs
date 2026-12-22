@@ -79,9 +79,25 @@ pub struct EngineSnapshot {
     pub manifests: BTreeMap<String, AppManifest>,
     pub start_menu_apps: Vec<StartMenuApp>,
     pub hub_unity_editors: Vec<ResolvedUnityEditor>,
+    /// Cached `m_EditorVersion` parsed from `<project>/ProjectSettings/ProjectVersion.txt`, keyed by project ID.
+    pub unity_project_versions: BTreeMap<String, String>,
     pub tasks: Vec<TaskInfo>,
     pub update_available: Option<UpdateAvailable>,
     pub last_notice: Option<String>,
+}
+
+impl EngineSnapshot {
+    /// Zero-I/O resolution of a project's effective Unity version (`preferred_editor_version` override
+    /// or cached `ProjectSettings/ProjectVersion.txt` detection).
+    pub fn effective_unity_project_version(&self, proj: &UnityProjectConfig) -> Option<String> {
+        if let Some(pref) = &proj.preferred_editor_version {
+            let trimmed = pref.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        self.unity_project_versions.get(&proj.id).cloned()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +119,7 @@ pub struct Engine {
     manifests: RwLock<BTreeMap<String, AppManifest>>,
     start_menu_apps: RwLock<Vec<StartMenuApp>>,
     hub_unity_editors: RwLock<Vec<ResolvedUnityEditor>>,
+    unity_project_versions: RwLock<BTreeMap<String, String>>,
     tasks: StdMutex<Vec<TaskInfo>>,
     cancellations: RwLock<BTreeMap<String, CancelFlag>>,
     update_available: RwLock<Option<UpdateAvailable>>,
@@ -133,6 +150,7 @@ impl Engine {
             manifests: cached_manifests.clone(),
             start_menu_apps: Vec::new(),
             hub_unity_editors: Vec::new(),
+            unity_project_versions: BTreeMap::new(),
             tasks: Vec::new(),
             update_available: None,
             last_notice: None,
@@ -149,6 +167,7 @@ impl Engine {
             manifests: RwLock::new(cached_manifests),
             start_menu_apps: RwLock::new(Vec::new()),
             hub_unity_editors: RwLock::new(Vec::new()),
+            unity_project_versions: RwLock::new(BTreeMap::new()),
             tasks: StdMutex::new(Vec::new()),
             cancellations: RwLock::new(BTreeMap::new()),
             update_available: RwLock::new(None),
@@ -183,6 +202,7 @@ impl Engine {
             manifests: self.manifests.read().await.clone(),
             start_menu_apps: self.start_menu_apps.read().await.clone(),
             hub_unity_editors: self.hub_unity_editors.read().await.clone(),
+            unity_project_versions: self.unity_project_versions.read().await.clone(),
             tasks,
             update_available: self.update_available.read().await.clone(),
             last_notice: self.last_notice.read().await.clone(),
@@ -195,12 +215,41 @@ impl Engine {
         self.publish_snapshot().await;
     }
 
-    /// Scans local Windows Unity Hub directories for already-installed Unity Editors.
+    /// Scans local Windows Unity Hub directories and refreshes cached `ProjectVersion.txt` values
+    /// off the UI render thread.
     pub async fn refresh_unity_editors(&self) {
-        let discovered = tokio::task::spawn_blocking(discover_unity_hub_editors)
-            .await
-            .unwrap_or_default();
+        let projects = self.config.read().await.unity_projects.clone();
+        let (discovered, proj_versions) = tokio::task::spawn_blocking(move || {
+            let eds = discover_unity_hub_editors();
+            let mut vers = BTreeMap::new();
+            for p in projects {
+                if let Some(v) = crate::unity_projects::parse_unity_project_version(Path::new(&p.path)) {
+                    vers.insert(p.id, v);
+                }
+            }
+            (eds, vers)
+        })
+        .await
+        .unwrap_or_default();
         *self.hub_unity_editors.write().await = discovered;
+        *self.unity_project_versions.write().await = proj_versions;
+        self.publish_snapshot().await;
+    }
+
+    async fn refresh_unity_project_versions(&self) {
+        let projects = self.config.read().await.unity_projects.clone();
+        let vers = tokio::task::spawn_blocking(move || {
+            let mut map = BTreeMap::new();
+            for p in projects {
+                if let Some(v) = crate::unity_projects::parse_unity_project_version(Path::new(&p.path)) {
+                    map.insert(p.id, v);
+                }
+            }
+            map
+        })
+        .await
+        .unwrap_or_default();
+        *self.unity_project_versions.write().await = vers;
         self.publish_snapshot().await;
     }
 
@@ -815,6 +864,7 @@ impl Engine {
         };
         cfg.unity_projects.push(entry.clone());
         self.update_config(cfg).await?;
+        self.refresh_unity_project_versions().await;
         Ok(entry)
     }
 
@@ -849,6 +899,7 @@ impl Engine {
         }
         if added > 0 {
             self.update_config(cfg).await?;
+            self.refresh_unity_project_versions().await;
         }
         Ok(added)
     }
@@ -865,12 +916,15 @@ impl Engine {
         } else {
             cfg.unity_projects.push(updated);
         }
-        self.update_config(cfg).await
+        self.update_config(cfg).await?;
+        self.refresh_unity_project_versions().await;
+        Ok(())
     }
 
     pub async fn remove_unity_project(&self, project_id: &str) -> Result<(), CoreError> {
         let mut cfg = self.config.read().await.clone();
         cfg.unity_projects.retain(|p| p.id != project_id);
+        self.unity_project_versions.write().await.remove(project_id);
         self.update_config(cfg).await
     }
 
@@ -1061,7 +1115,9 @@ fn append_unity_project_quick_items(
     for proj in &snapshot.config.unity_projects {
         let key = format!("unityproj:{}", proj.id);
         let hist = snapshot.state.launch_history.get(&key);
-        let ver = effective_project_version(proj).unwrap_or_else(|| "未知版本".to_owned());
+        let ver = snapshot
+            .effective_unity_project_version(proj)
+            .unwrap_or_else(|| "未知版本".to_owned());
         let source_label = format!("Unity {ver}");
         let subtitle = if proj.notes.trim().is_empty() {
             format!("Unity {ver} · {}", proj.path)

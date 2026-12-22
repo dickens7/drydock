@@ -7,22 +7,29 @@ use drydock_core::{
     matches_pinyin_query,
 };
 use drydock_manifest::{
-    AppKind, AppManifest, CustomLocalApp, SourceConfig, SourceKind, ThemePreference, sanitize_user_path,
+    AppKind, AppManifest, ArtifactFormat, CustomLocalApp, SourceConfig, SourceKind, ThemePreference,
+    sanitize_user_path,
 };
 use drydock_transport::SourceHealth;
 use drydock_win::{DesktopEvent, DesktopService, SingleInstanceGuard, pick_file_async, pick_folder_async};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, Entity, Image, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px, rgb,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::UnboundedSender;
@@ -229,6 +236,13 @@ impl DrydockApp {
             eng_sm.refresh_unity_editors().await;
         });
 
+        // Open directly onto the graphical Packager tab when launched with `--pack`.
+        let initial_tab = if packager_enabled {
+            NavTab::Packager
+        } else {
+            NavTab::Installed
+        };
+
         Self {
             engine,
             tokio,
@@ -240,7 +254,7 @@ impl DrydockApp {
             packager_view,
             unity_projects_view,
             snapshot,
-            active_tab: NavTab::Installed,
+            active_tab: initial_tab,
             search_input,
             search_query: String::new(),
             store_filter: StoreFilter::NotInstalled,
@@ -348,7 +362,7 @@ impl DrydockApp {
 
         let target_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入或浏览该应用的自定义安装目录")
+                .placeholder("输入或浏览该应用的独立安装目录")
                 .default_value(default_dir.clone())
         });
 
@@ -560,7 +574,7 @@ impl DrydockApp {
         cx.notify();
     }
 
-    fn add_new_source(&mut self, cx: &mut Context<Self>) {
+    fn add_new_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_source_name.read(cx).value().trim().to_owned();
         let url = sanitize_user_path(&self.new_source_url.read(cx).value());
         if name.is_empty() || url.is_empty() {
@@ -578,6 +592,11 @@ impl DrydockApp {
             priority,
             enabled: true,
         };
+        self.new_source_name
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.new_source_url
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+
         let eng = Arc::clone(&self.engine);
         self.tokio.spawn(async move {
             if let Err(e) = eng.add_or_update_source(source).await {
@@ -632,9 +651,13 @@ impl DrydockApp {
     }
 
     /// Opens a native OS folder picker asynchronously on a clean STA thread and writes back to `target`.
+    /// When `app_id_subdir` is `Some(app_id)` and the user picks a protected/root directory
+    /// (e.g. `drydock.exe`'s own folder or a drive root), automatically appends `apps/<app_id>` or `<app_id>`.
     fn browse_folder_into(
         target: Entity<InputState>,
         title: &'static str,
+        app_id_subdir: Option<String>,
+        auto_fill_source_name: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -646,10 +669,25 @@ impl DrydockApp {
         };
         let rx = pick_folder_async(title, initial);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Some(dir)) = rx.await else {
+            let Ok(Some(mut dir)) = rx.await else {
                 return;
             };
-            let _ = this.update_in(cx, |_, window, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(app_id) = &app_id_subdir {
+                    let default_root = app.engine.layout().default_install_root(&app.snapshot.config);
+                    if app.engine.layout().is_protected_dir(&dir).is_some() {
+                        dir = dir.join("apps").join(app_id);
+                    } else if dir == default_root {
+                        dir = dir.join(app_id);
+                    }
+                }
+                if auto_fill_source_name
+                    && app.new_source_name.read(cx).value().trim().is_empty()
+                    && let Some(folder_name) = dir.file_name().and_then(|s| s.to_str())
+                {
+                    app.new_source_name
+                        .update(cx, |s, cx| s.set_value(folder_name.to_owned(), window, cx));
+                }
                 let text = dir.display().to_string();
                 target.update(cx, |s, cx| s.set_value(text, window, cx));
                 cx.notify();
@@ -662,7 +700,7 @@ impl DrydockApp {
         let rx = pick_file_async(
             "选择本机应用可执行文件",
             "应用程序",
-            &["exe", "lnk", "bat", "cmd"],
+            &["exe", "lnk", "url", "bat", "cmd"],
             None,
         );
         cx.spawn_in(window, async move |this, cx| {
@@ -685,6 +723,71 @@ impl DrydockApp {
         .detach();
     }
 
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = self.snapshot.config.ui.theme == ThemePreference::Dark;
+        let mode_label = match self.engine.layout().mode {
+            RunMode::Portable { .. } => "便携模式",
+            RunMode::Standard => "标准模式",
+        };
+        let connected = self
+            .snapshot
+            .sources
+            .iter()
+            .filter(|s| matches!(s.health, SourceHealth::Connected))
+            .count();
+        let total_src = self.snapshot.sources.len();
+
+        let src_tag = if connected > 0 {
+            Tag::success()
+                .xsmall()
+                .outline()
+                .child(format!("{connected}/{total_src} 源在线"))
+        } else if total_src == 0 {
+            Tag::secondary().xsmall().child("未配源")
+        } else {
+            Tag::warning().xsmall().outline().child("离线")
+        };
+
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .px_3()
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(img(Arc::clone(&self.brand_icon)).size(px(18.0)).rounded_sm())
+                        .child(div().text_sm().font_semibold().child("Drydock"))
+                        .child(Tag::secondary().xsmall().child(mode_label)),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .pr_2()
+                        .items_center()
+                        .child(src_tag)
+                        .child(
+                            Button::new("tb-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RefreshCw)
+                                .on_click(cx.listener(|this, _, _, cx| this.trigger_refresh(cx))),
+                        )
+                        .child(
+                            Button::new("tb-theme")
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_dark { IconName::Sun } else { IconName::Moon })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_theme(window, cx);
+                                })),
+                        ),
+                ),
+        )
+    }
+
     fn render_banners(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = v_flex().w_full().gap_2();
 
@@ -693,20 +796,31 @@ impl DrydockApp {
                 "发现 Drydock 新版本 v{}（当前 v{}）{}",
                 upd.target_version,
                 upd.current_version,
-                if upd.mandatory { " [必须更新]" } else { "" }
+                if upd.mandatory { " · 必须更新" } else { "" }
             );
             container = container.child(
                 h_flex()
                     .w_full()
                     .px_4()
                     .py_2()
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
-                    .border_color(rgb(0x38bdf8))
+                    .border_color(cx.theme().primary)
                     .bg(cx.theme().secondary)
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().font_semibold().child(text))
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::ArrowUp)
+                                    .small()
+                                    .text_color(cx.theme().primary),
+                            )
+                            .child(div().text_sm().font_semibold().child(text)),
+                    )
                     .child(
                         Button::new("apply-self-update")
                             .primary()
@@ -727,13 +841,24 @@ impl DrydockApp {
                             .w_full()
                             .px_4()
                             .py_2()
-                            .rounded_lg()
+                            .rounded_xl()
                             .border_1()
-                            .border_color(rgb(0xf59e0b))
+                            .border_color(cx.theme().warning)
                             .bg(cx.theme().secondary)
                             .justify_between()
                             .items_center()
-                            .child(div().text_sm().child(label))
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .small()
+                                            .text_color(cx.theme().warning),
+                                    )
+                                    .child(div().text_sm().child(label)),
+                            )
                             .child(
                                 Button::new(SharedString::from(format!("smb-login-{sid}")))
                                     .primary()
@@ -747,27 +872,35 @@ impl DrydockApp {
                 }
                 SourceHealth::CredentialConflict { share } => {
                     let sid = src.config.id.clone();
-                    let label = format!(
-                        "检测到 Windows SMB 会话冲突 (1219): {}，需断开旧连接后重新登录",
-                        share
-                    );
+                    let label = format!("检测到 Windows SMB 会话冲突 (1219): {}，需断开旧连接重连", share);
                     container = container.child(
                         h_flex()
                             .w_full()
                             .px_4()
                             .py_2()
-                            .rounded_lg()
+                            .rounded_xl()
                             .border_1()
                             .border_color(cx.theme().danger)
                             .bg(cx.theme().secondary)
                             .justify_between()
                             .items_center()
-                            .child(div().text_sm().child(label))
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::CircleAlert)
+                                            .small()
+                                            .text_color(cx.theme().danger),
+                                    )
+                                    .child(div().text_sm().child(label)),
+                            )
                             .child(
                                 Button::new(SharedString::from(format!("smb-conflict-{sid}")))
                                     .danger()
                                     .small()
-                                    .label("清除冲突并重新登录")
+                                    .label("清除冲突重连")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_smb_login(sid.clone(), true, cx);
                                     })),
@@ -784,24 +917,37 @@ impl DrydockApp {
                     .w_full()
                     .px_3()
                     .py_2()
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(notice.clone()),
+                            .gap_2()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(
+                                Icon::new(IconName::Info)
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(notice.clone()),
+                            ),
                     )
                     .child(
                         Button::new("dismiss-notice")
                             .ghost()
                             .xsmall()
-                            .label("关闭")
+                            .icon(IconName::Close)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.status_toast = None;
                                 let eng = Arc::clone(&this.engine);
@@ -817,6 +963,67 @@ impl DrydockApp {
         container
     }
 
+    fn render_nav_row(
+        &self,
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        badge: Option<(usize, bool)>,
+        tab: NavTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.active_tab == tab;
+        let fg = if selected {
+            cx.theme().primary_foreground
+        } else {
+            cx.theme().foreground
+        };
+
+        h_flex()
+            .id(id)
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .justify_between()
+            .items_center()
+            .cursor_pointer()
+            .when(selected, |el| el.bg(cx.theme().primary).text_color(fg))
+            .when(!selected, |el| {
+                el.text_color(fg).hover(|s| s.bg(cx.theme().accent))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.active_tab = tab;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(icon).small().text_color(fg))
+                    .child(div().text_sm().when(selected, |d| d.font_semibold()).child(label)),
+            )
+            .when_some(badge.filter(|&(n, _)| n > 0), |el, (n, highlight_count)| {
+                if selected {
+                    el.child(
+                        div()
+                            .px_2()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(cx.theme().background)
+                            .text_color(cx.theme().foreground)
+                            .text_xs()
+                            .font_semibold()
+                            .child(format!("{n}")),
+                    )
+                } else if highlight_count {
+                    el.child(Tag::primary().xsmall().rounded_full().child(format!("{n}")))
+                } else {
+                    el.child(Tag::secondary().xsmall().rounded_full().child(format!("{n}")))
+                }
+            })
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_tasks = self
             .snapshot
@@ -824,57 +1031,22 @@ impl DrydockApp {
             .iter()
             .filter(|t| !t.phase.is_terminal())
             .count();
-        let connected_sources = self
-            .snapshot
-            .sources
-            .iter()
-            .filter(|s| matches!(s.health, SourceHealth::Connected))
-            .count();
         let installed_count = self.snapshot.state.installed.len();
+        let uninst_count = self
+            .snapshot
+            .catalog_apps
+            .iter()
+            .filter(|e| !self.snapshot.state.installed.contains_key(&e.summary.id))
+            .count();
         let unity_proj_count = self.snapshot.config.unity_projects.len();
-
-        let installed_label = if installed_count > 0 {
-            format!("我的应用 ({installed_count})")
-        } else {
-            "我的应用".to_owned()
-        };
-        let unity_label = if unity_proj_count > 0 {
-            format!("Unity 项目 ({unity_proj_count})")
-        } else {
-            "Unity 项目".to_owned()
-        };
-        let tasks_label = if active_tasks > 0 {
-            format!("下载与任务 ({active_tasks})")
-        } else {
-            "下载与任务".to_owned()
-        };
-
-        let nav_btn = |id: &'static str, label: String, tab: NavTab| {
-            let selected = self.active_tab == tab;
-            let mut btn =
-                Button::new(id)
-                    .w_full()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = tab;
-                        cx.notify();
-                    }));
-            if selected {
-                btn = btn.primary();
-            } else {
-                btn = btn.ghost();
-            }
-            btn
-        };
-
         let hotkey_label = self.snapshot.config.ui.quick_launch_hotkey.clone();
-        let is_dark = self.snapshot.config.ui.theme == ThemePreference::Dark;
         let quick_tx = self.desktop_tx.clone();
 
         v_flex()
-            .w(px(236.0))
+            .w(px(244.0))
+            .flex_shrink_0()
             .h_full()
-            .p_4()
+            .p_3()
             .gap_3()
             .border_r_1()
             .border_color(cx.theme().border)
@@ -883,84 +1055,162 @@ impl DrydockApp {
             .child(
                 v_flex()
                     .gap_3()
+                    // Brand header
                     .child(
                         h_flex()
+                            .px_1()
+                            .py_1()
                             .gap_3()
                             .items_center()
-                            .pb_2()
                             .child(img(Arc::clone(&self.brand_icon)).size(px(36.0)).rounded_lg())
                             .child(
                                 v_flex()
-                                    .gap(px(2.0))
+                                    .gap(px(1.0))
                                     .child(div().text_base().font_bold().child("Drydock"))
-                                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                        format!(
-                                            "v{} · {} 源在线",
-                                            env!("CARGO_PKG_VERSION"),
-                                            connected_sources
-                                        ),
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("Launcher v{}", env!("CARGO_PKG_VERSION"))),
+                                    ),
                             ),
                     )
+                    // Spotlight Quick Launch trigger bar
                     .child(
-                        Button::new("open-quick-launcher")
-                            .outline()
-                            .small()
+                        h_flex()
+                            .id("sidebar-quick-launch")
                             .w_full()
-                            .label(if hotkey_label.is_empty() {
-                                "快速启动器".to_owned()
-                            } else {
-                                format!("快速启动 ({hotkey_label})")
-                            })
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().background)
+                            .justify_between()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(cx.theme().primary))
                             .on_click(cx.listener(move |_, _, _, _| {
                                 let _ = quick_tx.send(DesktopEvent::ToggleQuickLauncher);
-                            })),
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .small()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("快速启动..."),
+                                    ),
+                            )
+                            .when(!hotkey_label.is_empty(), |el| el.child(Kbd::label(hotkey_label))),
                     )
+                    // Main Workspace Group
                     .child(
                         v_flex()
                             .gap_1()
-                            .pt_1()
-                            .child(nav_btn("nav-installed", installed_label, NavTab::Installed))
-                            .child(nav_btn("nav-store", "应用库 / 添加".into(), NavTab::Store))
-                            .child(nav_btn("nav-unity-proj", unity_label, NavTab::UnityProjects))
-                            .child(nav_btn("nav-local", "本机与扫描应用".into(), NavTab::LocalApps))
-                            .child(nav_btn("nav-tasks", tasks_label, NavTab::Tasks))
-                            .child(nav_btn("nav-settings", "设置与分发源".into(), NavTab::Settings))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("工作台"),
+                            )
+                            .child(self.render_nav_row(
+                                "nav-installed",
+                                IconName::LayoutDashboard,
+                                "我的应用",
+                                Some((installed_count, false)),
+                                NavTab::Installed,
+                                cx,
+                            ))
+                            .child(self.render_nav_row(
+                                "nav-store",
+                                IconName::Inbox,
+                                "应用库",
+                                Some((uninst_count, false)),
+                                NavTab::Store,
+                                cx,
+                            ))
+                            .child(self.render_nav_row(
+                                "nav-unity-proj",
+                                IconName::Cpu,
+                                "Unity 项目",
+                                Some((unity_proj_count, false)),
+                                NavTab::UnityProjects,
+                                cx,
+                            ))
+                            .child(self.render_nav_row(
+                                "nav-local",
+                                IconName::SquareTerminal,
+                                "本机与扫描",
+                                None,
+                                NavTab::LocalApps,
+                                cx,
+                            )),
+                    )
+                    // System & Admin Group
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("系统与维护"),
+                            )
+                            .child(self.render_nav_row(
+                                "nav-tasks",
+                                IconName::ArrowDown,
+                                "下载与队列",
+                                Some((active_tasks, true)),
+                                NavTab::Tasks,
+                                cx,
+                            ))
+                            .child(self.render_nav_row(
+                                "nav-settings",
+                                IconName::Settings,
+                                "设置与分发源",
+                                None,
+                                NavTab::Settings,
+                                cx,
+                            ))
                             .when(self.packager_enabled, |el| {
-                                el.child(nav_btn(
+                                el.child(self.render_nav_row(
                                     "nav-pack",
-                                    "打包与发布 (--pack)".into(),
+                                    IconName::Frame,
+                                    "打包与发布",
+                                    None,
                                     NavTab::Packager,
+                                    cx,
                                 ))
                             }),
                     ),
             )
             .child(
                 v_flex()
-                    .gap_2()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("refresh-catalog")
-                                    .outline()
-                                    .small()
-                                    .flex_1()
-                                    .label("刷新目录")
-                                    .on_click(cx.listener(|this, _, _, cx| this.trigger_refresh(cx))),
-                            )
-                            .child(
-                                Button::new("toggle-theme")
-                                    .ghost()
-                                    .small()
-                                    .label(if is_dark { "浅色" } else { "深色" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_theme(window, cx);
-                                    })),
-                            ),
+                        Button::new("sidebar-refresh")
+                            .outline()
+                            .small()
+                            .w_full()
+                            .icon(IconName::RefreshCw)
+                            .label("刷新分发源目录")
+                            .on_click(cx.listener(|this, _, _, cx| this.trigger_refresh(cx))),
                     ),
             )
     }
@@ -1025,15 +1275,21 @@ impl DrydockApp {
             list = list.child(
                 v_flex()
                     .w_full()
-                    .p_8()
+                    .py_12()
+                    .px_6()
                     .gap_3()
                     .items_center()
                     .rounded_xl()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
+                    .child(
+                        Icon::new(IconName::LayoutDashboard)
+                            .large()
+                            .text_color(cx.theme().muted_foreground),
+                    )
                     .child(div().text_base().font_semibold().child(if query.is_empty() {
-                        "还没有通过 Drydock 安装应用"
+                        "还没有已安装的应用"
                     } else {
                         "没有匹配的已安装应用"
                     }))
@@ -1041,12 +1297,13 @@ impl DrydockApp {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("点击下方按钮前往应用库，从内网 SMB / HTTP / 本地分发源安装应用。"),
+                            .child("从内网 SMB / HTTP / 本地分发源添加并安装应用后，会在这里直接展示。"),
                     )
                     .child(
                         Button::new("empty-go-store")
                             .primary()
-                            .label("+ 添加应用")
+                            .icon(IconName::Plus)
+                            .label("添加应用")
                             .on_click(cx.listener(|this, _, _, cx| this.open_add_apps_store(cx))),
                     ),
             );
@@ -1058,7 +1315,7 @@ impl DrydockApp {
 
         v_flex()
             .w_full()
-            .gap_3()
+            .gap_4()
             .child(
                 h_flex()
                     .w_full()
@@ -1067,13 +1324,13 @@ impl DrydockApp {
                     .child(
                         v_flex()
                             .gap(px(2.0))
-                            .child(div().text_lg().font_bold().child("我的应用"))
+                            .child(div().text_xl().font_bold().child("我的应用"))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!(
-                                        "默认仅展示已安装应用（共 {} 项），点 ··· 展开更多操作",
+                                        "共 {} 个已安装应用 · 点击 ··· 展开目录管理与卸载",
                                         installed_entries.len()
                                     )),
                             ),
@@ -1082,11 +1339,16 @@ impl DrydockApp {
                         Button::new("home-add-app")
                             .primary()
                             .small()
-                            .label("+ 添加应用")
+                            .icon(IconName::Plus)
+                            .label("添加应用")
                             .on_click(cx.listener(|this, _, _, cx| this.open_add_apps_store(cx))),
                     ),
             )
-            .child(Input::new(&self.search_input))
+            .child(
+                Input::new(&self.search_input)
+                    .prefix(Icon::new(IconName::Search).small())
+                    .cleanable(true),
+            )
             .child(list)
     }
 
@@ -1175,14 +1437,15 @@ impl DrydockApp {
                 .child(status_chip("f-st-inst", "已安装", StoreFilter::Installed))
         };
 
-        let mut source_bar = h_flex().gap_1().items_center().flex_wrap().child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .mr_1()
-                .child("来源:"),
-        );
-        {
+        let show_sources = source_chips.len() > 1;
+        let source_bar = if show_sources {
+            let mut bar = h_flex().gap_1().items_center().flex_wrap().child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .mr_1()
+                    .child("来源:"),
+            );
             let mut all_btn = Button::new("f-src-all")
                 .xsmall()
                 .label("全部源")
@@ -1195,7 +1458,7 @@ impl DrydockApp {
             } else {
                 all_btn.outline()
             };
-            source_bar = source_bar.child(all_btn);
+            bar = bar.child(all_btn);
             for (sid, sname) in source_chips {
                 let active = self.source_filter.as_deref() == Some(sid.as_str());
                 let sid_click = sid.clone();
@@ -1207,18 +1470,22 @@ impl DrydockApp {
                         cx.notify();
                     }));
                 b = if active { b.primary() } else { b.outline() };
-                source_bar = source_bar.child(b);
+                bar = bar.child(b);
             }
-        }
+            Some(bar)
+        } else {
+            None
+        };
 
-        let mut cat_bar = h_flex().gap_1().items_center().flex_wrap().child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .mr_1()
-                .child("分类:"),
-        );
-        {
+        let show_cats = category_chips.len() > 1;
+        let cat_bar = if show_cats {
+            let mut bar = h_flex().gap_1().items_center().flex_wrap().child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .mr_1()
+                    .child("分类:"),
+            );
             let mut all_btn = Button::new("f-cat-all")
                 .xsmall()
                 .label("全部分类")
@@ -1231,7 +1498,7 @@ impl DrydockApp {
             } else {
                 all_btn.outline()
             };
-            cat_bar = cat_bar.child(all_btn);
+            bar = bar.child(all_btn);
             for cat in category_chips {
                 let active = self.category_filter.as_deref() == Some(cat.as_str());
                 let cat_click = cat.clone();
@@ -1243,28 +1510,37 @@ impl DrydockApp {
                         cx.notify();
                     }));
                 b = if active { b.primary() } else { b.outline() };
-                cat_bar = cat_bar.child(b);
+                bar = bar.child(b);
             }
-        }
+            Some(bar)
+        } else {
+            None
+        };
 
         let mut list = v_flex().w_full().gap_3();
         if filtered.is_empty() {
             list = list.child(
                 v_flex()
                     .w_full()
-                    .p_8()
+                    .py_12()
+                    .px_6()
                     .gap_2()
                     .items_center()
                     .rounded_xl()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
+                    .child(
+                        Icon::new(IconName::Inbox)
+                            .large()
+                            .text_color(cx.theme().muted_foreground),
+                    )
                     .child(div().text_base().font_semibold().child("当前筛选下暂无应用"))
                     .child(
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("可以切换上方状态/来源/分类筛选，或在「设置与分发源」中添加新的分发源。"),
+                            .child("可以切换上方筛选条件，或前往「设置与分发源」添加新的分发源。"),
                     ),
             );
         } else {
@@ -1275,17 +1551,31 @@ impl DrydockApp {
 
         v_flex()
             .w_full()
-            .gap_3()
+            .gap_4()
             .child(
                 h_flex()
                     .w_full()
                     .justify_between()
                     .items_center()
-                    .child(div().text_lg().font_bold().child("应用库 · 添加未安装应用"))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(div().text_xl().font_bold().child("应用库"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "聚合展示所有在线分发源应用（当前匹配 {} 项）",
+                                        filtered.len()
+                                    )),
+                            ),
+                    )
                     .child(
                         Button::new("back-to-installed")
-                            .ghost()
+                            .outline()
                             .small()
+                            .icon(IconName::ArrowLeft)
                             .label("返回我的应用")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_tab = NavTab::Installed;
@@ -1294,30 +1584,23 @@ impl DrydockApp {
                     ),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .child(div().flex_1().child(Input::new(&self.search_input)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("共 {} 项", filtered.len())),
-                    ),
+                Input::new(&self.search_input)
+                    .prefix(Icon::new(IconName::Search).small())
+                    .cleanable(true),
             )
             .child(
                 v_flex()
                     .w_full()
-                    .p_3()
+                    .px_4()
+                    .py_3()
                     .gap_2()
                     .rounded_xl()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
                     .child(status_bar)
-                    .child(source_bar)
-                    .child(cat_bar),
+                    .when_some(source_bar, |el, bar| el.child(bar))
+                    .when_some(cat_bar, |el, bar| el.child(bar)),
             )
             .child(list)
     }
@@ -1333,16 +1616,23 @@ impl DrydockApp {
         let has_update = installed.is_some_and(|i| i.version != app.latest_version);
         let badge = kind_badge(app.kind, manifest_format);
 
-        let (status_text, status_color, left_accent) = match (installed.is_some(), has_update) {
-            (true, true) => ("可更新", rgb(0xf59e0b), rgb(0xf59e0b)),
-            (true, false) => ("已安装", rgb(0x10b981), rgb(0x10b981)),
-            (false, _) => ("未安装", rgb(0x64748b), rgb(0x334155)),
+        let avatar_icon = match (app.kind, manifest_format) {
+            (AppKind::UnityEditor, _) => IconName::Cpu,
+            (AppKind::Portable, Some(ArtifactFormat::RawExe)) => IconName::SquareTerminal,
+            (AppKind::Portable, _) => IconName::Folder,
+            (AppKind::Installer, _) => IconName::HardDrive,
+        };
+
+        let status_tag = match (installed.is_some(), has_update) {
+            (true, true) => Tag::warning().xsmall().child("可更新"),
+            (true, false) => Tag::success().xsmall().child("已安装"),
+            (false, _) => Tag::secondary().xsmall().child("未安装"),
         };
 
         let install_dir = installed.map(|i| self.engine.layout().resolve_stored_path(&i.install_dir));
         let install_path_text = installed
             .zip(install_dir.as_ref())
-            .map(|(i, dir)| format!("本地 v{} · {}", i.version, dir.display()));
+            .map(|(i, dir)| format!("v{} · {}", i.version, dir.display()));
 
         let menu_expanded = self.expanded_app_menu.as_deref() == Some(app.id.as_str());
         let pin_key = format!("drydock:{}", app.id);
@@ -1353,13 +1643,14 @@ impl DrydockApp {
             .iter()
             .any(|k| k == &pin_key);
 
-        let mut primary_actions = h_flex().gap_2().items_center();
+        let mut primary_actions = h_flex().flex_shrink_0().gap_2().items_center();
         if install_dir.is_some() {
             let launch_id = app.id.clone();
             primary_actions = primary_actions.child(
                 Button::new(SharedString::from(format!("launch-{}", app.id)))
                     .primary()
                     .small()
+                    .icon(IconName::Play)
                     .label("启动")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.trigger_launch(launch_id.clone(), cx);
@@ -1371,7 +1662,8 @@ impl DrydockApp {
                     Button::new(SharedString::from(format!("upgrade-{}", app.id)))
                         .outline()
                         .small()
-                        .label(format!("升级至 {}", app.latest_version))
+                        .icon(IconName::ArrowUp)
+                        .label(format!("升级 {}", app.latest_version))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_install_dialog(&entry_clone, window, cx);
                         })),
@@ -1382,7 +1674,11 @@ impl DrydockApp {
                 Button::new(SharedString::from(format!("more-{}", app.id)))
                     .ghost()
                     .small()
-                    .label(if menu_expanded { "收起" } else { "···" })
+                    .icon(if menu_expanded {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::Ellipsis
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.expanded_app_menu.as_deref() == Some(toggle_id.as_str()) {
                             this.expanded_app_menu = None;
@@ -1398,6 +1694,7 @@ impl DrydockApp {
                 Button::new(SharedString::from(format!("install-{}", app.id)))
                     .primary()
                     .small()
+                    .icon(IconName::ArrowDown)
                     .label("安装...")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_install_dialog(&entry_clone, window, cx);
@@ -1410,7 +1707,7 @@ impl DrydockApp {
             let reloc_name = app.name.clone();
             let reloc_dir = dir.display().to_string();
             let uninstall_id = app.id.clone();
-            let pin_k = pin_key.clone();
+            let pin_k = pin_key;
             h_flex()
                 .w_full()
                 .px_4()
@@ -1425,10 +1722,15 @@ impl DrydockApp {
                     Button::new(SharedString::from(format!("pin-app-{}", app.id)))
                         .outline()
                         .xsmall()
-                        .label(if is_pinned {
-                            "取消快速启动置顶"
+                        .icon(if is_pinned {
+                            IconName::StarOff
                         } else {
-                            "置顶到快速启动"
+                            IconName::Star
+                        })
+                        .label(if is_pinned {
+                            "取消置顶"
+                        } else {
+                            "快速启动置顶"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let eng = Arc::clone(&this.engine);
@@ -1443,6 +1745,7 @@ impl DrydockApp {
                     Button::new(SharedString::from(format!("open-dir-{}", app.id)))
                         .outline()
                         .xsmall()
+                        .icon(IconName::FolderOpen)
                         .label("打开目录")
                         .on_click(cx.listener(move |_, _, _, _| {
                             open_folder_in_file_manager(&dir);
@@ -1452,6 +1755,7 @@ impl DrydockApp {
                     Button::new(SharedString::from(format!("reloc-{}", app.id)))
                         .outline()
                         .xsmall()
+                        .icon(IconName::Replace)
                         .label("迁移目录")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_relocate_dialog(
@@ -1467,6 +1771,7 @@ impl DrydockApp {
                     Button::new(SharedString::from(format!("uninstall-{}", app.id)))
                         .danger()
                         .xsmall()
+                        .icon(IconName::Delete)
                         .label("卸载")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.trigger_uninstall(uninstall_id.clone(), cx);
@@ -1484,17 +1789,32 @@ impl DrydockApp {
             .child(
                 h_flex()
                     .w_full()
-                    .child(div().w(px(4.0)).h_full().bg(left_accent))
+                    .p_4()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
                     .child(
                         h_flex()
                             .flex_1()
-                            .p_4()
-                            .justify_between()
+                            .gap_3()
                             .items_center()
-                            .gap_4()
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .size(px(42.0))
+                                    .flex_shrink_0()
+                                    .rounded_xl()
+                                    .bg(cx.theme().background)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(avatar_icon)),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()
+                                    .overflow_hidden()
                                     .gap_1()
                                     .child(
                                         h_flex()
@@ -1502,78 +1822,53 @@ impl DrydockApp {
                                             .items_center()
                                             .flex_wrap()
                                             .child(div().text_base().font_semibold().child(app.name.clone()))
+                                            .child(status_tag)
                                             .child(
-                                                div()
-                                                    .px_2()
-                                                    .py(px(2.0))
-                                                    .rounded_full()
-                                                    .bg(status_color)
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(rgb(0xffffff))
-                                                    .child(status_text),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px_2()
-                                                    .py(px(2.0))
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(rgb(0x38bdf8))
-                                                    .text_xs()
+                                                Tag::info()
+                                                    .xsmall()
+                                                    .outline()
                                                     .child(format!("源: {}", entry.source_name)),
                                             )
-                                            .child(
-                                                div()
-                                                    .px_2()
-                                                    .py(px(2.0))
-                                                    .rounded_md()
-                                                    .bg(cx.theme().background)
-                                                    .text_xs()
-                                                    .child(badge),
-                                            )
+                                            .child(Tag::secondary().xsmall().child(badge))
                                             .when(!app.category.is_empty(), |el| {
                                                 el.child(
-                                                    div()
-                                                        .px_2()
-                                                        .py(px(2.0))
-                                                        .rounded_md()
-                                                        .bg(cx.theme().background)
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
+                                                    Tag::secondary()
+                                                        .xsmall()
+                                                        .outline()
                                                         .child(app.category.clone()),
                                                 )
                                             })
                                             .when(is_pinned, |el| {
-                                                el.child(
-                                                    div().text_xs().text_color(rgb(0xf59e0b)).child("★ 置顶"),
-                                                )
+                                                el.child(Tag::warning().xsmall().outline().child("置顶"))
                                             })
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child(format!("v{}", app.latest_version)),
+                                                    .child(format!("最新 v{}", app.latest_version)),
                                             ),
                                     )
-                                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
-                                        if app.summary.is_empty() {
-                                            app.id.clone()
-                                        } else {
-                                            app.summary.clone()
-                                        },
-                                    ))
+                                    .when(!app.summary.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(app.summary.clone()),
+                                        )
+                                    })
                                     .when_some(install_path_text, |el, txt| {
                                         el.child(
                                             div()
                                                 .text_xs()
                                                 .text_color(cx.theme().muted_foreground)
+                                                .truncate()
                                                 .child(txt),
                                         )
                                     }),
-                            )
-                            .child(primary_actions),
-                    ),
+                            ),
+                    )
+                    .child(primary_actions),
             )
             .when_some(overflow_bar, |el, bar| el.child(bar))
     }
@@ -1637,6 +1932,7 @@ impl DrydockApp {
 
         let default_dir_reset = dlg.default_dir.clone();
         let dir_input_browse = dlg.target_dir_input.clone();
+        let app_id_sub = dlg.app_id.clone();
 
         v_flex()
             .w_full()
@@ -1644,7 +1940,7 @@ impl DrydockApp {
             .gap_3()
             .rounded_xl()
             .border_1()
-            .border_color(rgb(0x38bdf8))
+            .border_color(cx.theme().primary)
             .bg(cx.theme().secondary)
             .child(
                 h_flex()
@@ -1657,16 +1953,22 @@ impl DrydockApp {
                             .child(format!("安装配置：{}", dlg.app_name)),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("预计下载总量：{}", format_bytes(total_bytes))),
+                        Tag::info()
+                            .xsmall()
+                            .outline()
+                            .child(format!("下载量 {}", format_bytes(total_bytes))),
                     ),
             )
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().text_sm().child("目标安装目录（可为本应用单独指定路径）："))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("独立目标安装目录（自动防嵌套保护）"),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -1675,11 +1977,14 @@ impl DrydockApp {
                                 Button::new("browse-install-dir")
                                     .outline()
                                     .small()
+                                    .icon(IconName::FolderOpen)
                                     .label("浏览...")
                                     .on_click(cx.listener(move |_, _, window, cx| {
                                         Self::browse_folder_into(
                                             dir_input_browse.clone(),
                                             "选择应用安装目录",
+                                            Some(app_id_sub.clone()),
+                                            false,
                                             window,
                                             cx,
                                         );
@@ -1719,6 +2024,7 @@ impl DrydockApp {
                         Button::new("confirm-install-dlg")
                             .primary()
                             .small()
+                            .icon(IconName::ArrowDown)
                             .label("开始安装")
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_install(cx))),
                     ),
@@ -1727,13 +2033,14 @@ impl DrydockApp {
 
     fn render_relocate_panel(&self, dlg: &PendingRelocateDialog, cx: &mut Context<Self>) -> impl IntoElement {
         let dir_input_browse = dlg.target_dir_input.clone();
+        let app_id_sub = dlg.app_id.clone();
         v_flex()
             .w_full()
             .p_4()
             .gap_3()
             .rounded_xl()
             .border_1()
-            .border_color(rgb(0x10b981))
+            .border_color(cx.theme().success)
             .bg(cx.theme().secondary)
             .child(
                 div()
@@ -1758,11 +2065,14 @@ impl DrydockApp {
                         Button::new("browse-reloc-dir")
                             .outline()
                             .small()
+                            .icon(IconName::FolderOpen)
                             .label("浏览...")
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 Self::browse_folder_into(
                                     dir_input_browse.clone(),
                                     "选择新的安装目录",
+                                    Some(app_id_sub.clone()),
+                                    false,
                                     window,
                                     cx,
                                 );
@@ -1787,6 +2097,7 @@ impl DrydockApp {
                         Button::new("confirm-reloc")
                             .primary()
                             .small()
+                            .icon(IconName::Replace)
                             .label("开始迁移")
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_relocate(cx))),
                     ),
@@ -1814,13 +2125,14 @@ impl DrydockApp {
         if self.snapshot.config.custom_apps.is_empty() {
             custom_list = custom_list.child(
                 div()
-                    .p_3()
+                    .p_4()
                     .rounded_lg()
                     .border_1()
                     .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("尚未手动添加本机绿色应用。添加后可直接在 Alt+Space 中用拼音秒搜启动。"),
+                    .child("尚未手动登记本机绿色应用。添加后可直接在 Alt+Space 中用拼音秒搜启动。"),
             );
         } else {
             for app in &self.snapshot.config.custom_apps {
@@ -1835,49 +2147,45 @@ impl DrydockApp {
                     h_flex()
                         .w_full()
                         .p_3()
-                        .rounded_xl()
+                        .rounded_lg()
                         .border_1()
                         .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
+                        .bg(cx.theme().background)
                         .justify_between()
                         .items_center()
+                        .gap_3()
                         .child(
                             v_flex()
+                                .flex_1()
+                                .overflow_hidden()
                                 .gap(px(2.0))
                                 .child(
                                     h_flex()
                                         .gap_2()
                                         .items_center()
                                         .child(div().text_sm().font_semibold().child(app.name.clone()))
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.0))
-                                                .rounded_md()
-                                                .bg(cx.theme().background)
-                                                .text_xs()
-                                                .child(app.category.clone()),
-                                        )
+                                        .child(Tag::secondary().xsmall().child(app.category.clone()))
                                         .when(is_pinned, |el| {
-                                            el.child(
-                                                div().text_xs().text_color(rgb(0xf59e0b)).child("★ 置顶"),
-                                            )
+                                            el.child(Tag::warning().xsmall().outline().child("置顶"))
                                         }),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
+                                        .truncate()
                                         .child(app.exe_path.clone()),
                                 ),
                         )
                         .child(
                             h_flex()
-                                .gap_2()
+                                .flex_shrink_0()
+                                .gap_1()
                                 .child(
                                     Button::new(SharedString::from(format!("run-custom-{}", app.id)))
                                         .primary()
                                         .xsmall()
+                                        .icon(IconName::Play)
                                         .label("启动")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let eng = Arc::clone(&this.engine);
@@ -1909,7 +2217,7 @@ impl DrydockApp {
                                         Button::new(SharedString::from(format!("dir-custom-{}", app.id)))
                                             .ghost()
                                             .xsmall()
-                                            .label("目录")
+                                            .icon(IconName::FolderOpen)
                                             .on_click(cx.listener(move |_, _, _, _| {
                                                 open_folder_in_file_manager(&dir);
                                             })),
@@ -1919,7 +2227,7 @@ impl DrydockApp {
                                     Button::new(SharedString::from(format!("rm-custom-{}", app.id)))
                                         .ghost()
                                         .xsmall()
-                                        .label("移除")
+                                        .icon(IconName::Delete)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let eng = Arc::clone(&this.engine);
                                             let id = remove_id.clone();
@@ -1960,10 +2268,11 @@ impl DrydockApp {
                     .rounded_lg()
                     .border_1()
                     .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(if total_sm == 0 {
-                        "当前没有扫描到 Windows 开始菜单应用（可在上方点击「重新扫描开始菜单」）。"
+                        "当前没有扫描到 Windows 开始菜单应用（可在右上角点击「重新扫描」）。"
                     } else {
                         "没有匹配的开始菜单应用。"
                     }),
@@ -1992,47 +2301,38 @@ impl DrydockApp {
                         .child(
                             v_flex()
                                 .flex_1()
+                                .overflow_hidden()
                                 .gap(px(2.0))
                                 .child(
                                     h_flex()
                                         .gap_2()
                                         .items_center()
                                         .child(div().text_sm().font_semibold().child(sm.name.clone()))
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py(px(1.0))
-                                                .rounded_md()
-                                                .bg(cx.theme().secondary)
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(sm.folder_category.clone()),
-                                        )
+                                        .child(Tag::secondary().xsmall().child(sm.folder_category.clone()))
                                         .when(is_pinned, |el| {
-                                            el.child(
-                                                div().text_xs().text_color(rgb(0xf59e0b)).child("★ 置顶"),
-                                            )
+                                            el.child(Tag::warning().xsmall().outline().child("置顶"))
                                         })
                                         .when(is_hidden, |el| {
-                                            el.child(
-                                                div().text_xs().text_color(cx.theme().danger).child("已屏蔽"),
-                                            )
+                                            el.child(Tag::danger().xsmall().outline().child("已屏蔽"))
                                         }),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
+                                        .truncate()
                                         .child(sm.shortcut_path.display().to_string()),
                                 ),
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .gap_1()
                                 .child(
                                     Button::new(SharedString::from(format!("sm-run-{}", sm.id)))
                                         .primary()
                                         .xsmall()
+                                        .icon(IconName::Play)
                                         .label("启动")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let eng = Arc::clone(&this.engine);
@@ -2064,7 +2364,7 @@ impl DrydockApp {
                                         Button::new(SharedString::from(format!("sm-dir-{}", sm.id)))
                                             .ghost()
                                             .xsmall()
-                                            .label("目录")
+                                            .icon(IconName::FolderOpen)
                                             .on_click(cx.listener(move |_, _, _, _| {
                                                 open_folder_in_file_manager(&dir);
                                             })),
@@ -2074,7 +2374,12 @@ impl DrydockApp {
                                     Button::new(SharedString::from(format!("sm-hide-{}", sm.id)))
                                         .ghost()
                                         .xsmall()
-                                        .label(if is_hidden { "恢复显示" } else { "屏蔽" })
+                                        .icon(if is_hidden {
+                                            IconName::Eye
+                                        } else {
+                                            IconName::EyeOff
+                                        })
+                                        .label(if is_hidden { "恢复" } else { "屏蔽" })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let eng = Arc::clone(&this.engine);
                                             let id = sm_hide_id.clone();
@@ -2090,7 +2395,7 @@ impl DrydockApp {
             if filtered_sm.len() > 60 {
                 sm_rows = sm_rows.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
                     format!(
-                        "当前仅展示前 60 / {} 项，请输入关键词或拼音精准筛选。",
+                        "当前展示前 60 / {} 项，输入关键词或拼音缩写可精准定位。",
                         filtered_sm.len()
                     ),
                 ));
@@ -2100,8 +2405,18 @@ impl DrydockApp {
         v_flex()
             .w_full()
             .gap_4()
-            .child(div().text_lg().font_bold().child("本机快捷应用与开始菜单扫描管理"))
-            // Add custom local exe
+            .child(
+                v_flex()
+                    .gap(px(2.0))
+                    .child(div().text_xl().font_bold().child("本机与扫描应用"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("管理手动添加的本机绿色工具及自动扫描的 Windows 开始菜单软件，统一供 Alt+Space 拼音快速启动。"),
+                    ),
+            )
+            // Section 1: Custom local executables
             .child(
                 v_flex()
                     .w_full()
@@ -2111,7 +2426,7 @@ impl DrydockApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
-                    .child(div().text_sm().font_semibold().child("手动添加本机已有软件 / 绿色工具"))
+                    .child(div().text_base().font_semibold().child("手动添加本机绿色软件"))
                     .child(
                         h_flex()
                             .gap_2()
@@ -2120,6 +2435,7 @@ impl DrydockApp {
                                 Button::new("browse-custom-exe")
                                     .outline()
                                     .small()
+                                    .icon(IconName::FolderOpen)
                                     .label("浏览文件...")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.browse_custom_exe(window, cx);
@@ -2136,15 +2452,16 @@ impl DrydockApp {
                                 Button::new("add-custom-app")
                                     .primary()
                                     .small()
-                                    .label("加入快速启动")
+                                    .icon(IconName::Plus)
+                                    .label("添加")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_custom_local_app(window, cx);
                                     })),
                             ),
-                    ),
+                    )
+                    .child(custom_list),
             )
-            .child(custom_list)
-            // Scanned Start Menu management section
+            // Section 2: Scanned Start Menu management
             .child(
                 v_flex()
                     .w_full()
@@ -2163,13 +2480,13 @@ impl DrydockApp {
                             .child(
                                 v_flex()
                                     .gap(px(2.0))
-                                    .child(div().text_sm().font_semibold().child("已扫描的 Windows 开始菜单应用"))
+                                    .child(div().text_base().font_semibold().child("Windows 开始菜单扫描列表"))
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!(
-                                                "共发现 {total_sm} 项 · 已屏蔽 {hidden_count} 项（屏蔽后不会出现在 Alt+Space 中）"
+                                                "共发现 {total_sm} 项 · 已屏蔽 {hidden_count} 项（屏蔽后不会出现在快速启动器中）"
                                             )),
                                     ),
                             )
@@ -2180,6 +2497,11 @@ impl DrydockApp {
                                         Button::new("sm-toggle-hidden")
                                             .outline()
                                             .small()
+                                            .icon(if self.sm_show_hidden {
+                                                IconName::EyeOff
+                                            } else {
+                                                IconName::Eye
+                                            })
                                             .label(if self.sm_show_hidden {
                                                 "隐藏已屏蔽项".to_owned()
                                             } else {
@@ -2194,7 +2516,8 @@ impl DrydockApp {
                                         Button::new("rescan-start-menu")
                                             .outline()
                                             .small()
-                                            .label("重新扫描开始菜单")
+                                            .icon(IconName::RefreshCw)
+                                            .label("重新扫描")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let eng = Arc::clone(&this.engine);
                                                 this.tokio.spawn(async move {
@@ -2206,7 +2529,11 @@ impl DrydockApp {
                                     ),
                             ),
                     )
-                    .child(Input::new(&self.sm_search_input))
+                    .child(
+                        Input::new(&self.sm_search_input)
+                            .prefix(Icon::new(IconName::Search).small())
+                            .cleanable(true),
+                    )
                     .child(sm_rows),
             )
     }
@@ -2217,15 +2544,28 @@ impl DrydockApp {
         let mut list = v_flex().w_full().gap_3();
         if self.snapshot.tasks.is_empty() {
             list = list.child(
-                div()
-                    .p_6()
+                v_flex()
+                    .w_full()
+                    .py_12()
+                    .px_6()
+                    .gap_2()
+                    .items_center()
                     .rounded_xl()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("当前没有下载或安装任务。"),
+                    .child(
+                        Icon::new(IconName::ArrowDown)
+                            .large()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().text_base().font_semibold().child("暂无下载或安装任务"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("在应用库中安装或升级应用时，实时下载进度会显示在这里。"),
+                    ),
             );
         } else {
             for task in self.snapshot.tasks.iter().rev() {
@@ -2235,17 +2575,28 @@ impl DrydockApp {
 
         v_flex()
             .w_full()
-            .gap_3()
+            .gap_4()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_lg().font_bold().child("下载与安装队列"))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(div().text_xl().font_bold().child("下载与安装队列"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("支持断点续传、SHA-256 完整性校验与即时取消"),
+                            ),
+                    )
                     .when(has_finished, |el| {
                         el.child(
                             Button::new("clear-finished-tasks")
                                 .outline()
                                 .small()
+                                .icon(IconName::Delete)
                                 .label("清空已完成 / 失败记录")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let eng = Arc::clone(&this.engine);
@@ -2295,11 +2646,11 @@ impl DrydockApp {
             _ => task_phase_label(&task.phase).to_owned(),
         };
 
-        let status_dot = match task.phase {
-            TaskPhase::Completed => rgb(0x10b981),
-            TaskPhase::Failed => rgb(0xef4444),
-            TaskPhase::Cancelled => rgb(0x64748b),
-            _ => rgb(0x38bdf8),
+        let phase_tag = match task.phase {
+            TaskPhase::Completed => Tag::success().xsmall().child(detail),
+            TaskPhase::Failed => Tag::danger().xsmall().child(detail),
+            TaskPhase::Cancelled => Tag::secondary().xsmall().child(detail),
+            _ => Tag::info().xsmall().outline().child(detail),
         };
 
         let cancel_id = task.id.clone();
@@ -2308,7 +2659,7 @@ impl DrydockApp {
         v_flex()
             .w_full()
             .p_4()
-            .gap_2()
+            .gap_3()
             .rounded_xl()
             .border_1()
             .border_color(cx.theme().border)
@@ -2317,23 +2668,12 @@ impl DrydockApp {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .child(div().text_sm().font_semibold().child(task.title.clone()))
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(div().size(px(8.0)).rounded_full().bg(status_dot))
-                            .child(div().text_sm().font_semibold().child(task.title.clone())),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(detail),
-                            )
+                            .child(phase_tag)
                             .when(is_active, |el| {
                                 el.child(
                                     Button::new(SharedString::from(format!("cancel-{cancel_id}")))
@@ -2359,7 +2699,7 @@ impl DrydockApp {
                                     Button::new(SharedString::from(format!("rm-task-{dismiss_id}")))
                                         .ghost()
                                         .xsmall()
-                                        .label("移除")
+                                        .icon(IconName::Close)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let eng = Arc::clone(&this.engine);
                                             let tid = dismiss_id.clone();
@@ -2395,8 +2735,8 @@ impl DrydockApp {
         let mut concurrency_row = h_flex().gap_2();
         for n in 1..=4 {
             let mut b = Button::new(SharedString::from(format!("conc-{n}")))
-                .small()
-                .label(format!("{n}"))
+                .xsmall()
+                .label(format!("{n} 线程"))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_download_concurrency(n, cx)));
             b = if n == current_conc {
                 b.primary()
@@ -2407,106 +2747,125 @@ impl DrydockApp {
         }
 
         let mut source_rows = v_flex().w_full().gap_2();
-        for src in &self.snapshot.sources {
-            let sid = src.config.id.clone();
-            let sid_rm = sid.clone();
-            let needs_login = matches!(src.health, SourceHealth::AuthRequired { .. });
-            let has_conflict = matches!(src.health, SourceHealth::CredentialConflict { .. });
-            let dot_color = match src.health {
-                SourceHealth::Connected => rgb(0x10b981),
-                SourceHealth::AuthRequired { .. } | SourceHealth::CredentialConflict { .. } => rgb(0xf59e0b),
-                SourceHealth::Unreachable { .. } => rgb(0xef4444),
-                _ => rgb(0x64748b),
-            };
-
+        if self.snapshot.sources.is_empty() {
             source_rows = source_rows.child(
-                h_flex()
-                    .w_full()
-                    .p_3()
+                div()
+                    .p_4()
                     .rounded_lg()
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().background)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(div().size(px(8.0)).rounded_full().bg(dot_color))
-                                    .child(div().text_sm().font_semibold().child(src.config.name.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(source_kind_label(src.config.kind)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!("[{}]", source_health_label(&src.health))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(src.config.url.clone()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .when(needs_login, |el| {
-                                let sid_l = sid.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!("set-login-{sid_l}")))
-                                        .primary()
-                                        .xsmall()
-                                        .label("登录")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.trigger_smb_login(sid_l.clone(), false, cx);
-                                        })),
-                                )
-                            })
-                            .when(has_conflict, |el| {
-                                let sid_c = sid.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!("set-fix-{sid_c}")))
-                                        .danger()
-                                        .xsmall()
-                                        .label("清冲突重连")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.trigger_smb_login(sid_c.clone(), true, cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!("rm-src-{sid_rm}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("移除")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let eng = Arc::clone(&this.engine);
-                                        let id = sid_rm.clone();
-                                        this.tokio.spawn(async move {
-                                            let _ = eng.remove_source(&id).await;
-                                            let _ = eng.refresh_catalog().await;
-                                        });
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("尚未配置任何分发源，请在下方添加 SMB 内网共享、HTTP 服务或本地目录。"),
             );
+        } else {
+            for src in &self.snapshot.sources {
+                let sid = src.config.id.clone();
+                let sid_rm = sid.clone();
+                let needs_login = matches!(src.health, SourceHealth::AuthRequired { .. });
+                let has_conflict = matches!(src.health, SourceHealth::CredentialConflict { .. });
+                let health_tag = match &src.health {
+                    SourceHealth::Connected => Tag::success().xsmall().child("已连接"),
+                    SourceHealth::AuthRequired { .. } => Tag::warning().xsmall().child("待登录"),
+                    SourceHealth::CredentialConflict { .. } => Tag::danger().xsmall().child("凭据冲突"),
+                    SourceHealth::Unreachable { .. } => Tag::danger()
+                        .xsmall()
+                        .outline()
+                        .child(source_health_label(&src.health)),
+                    _ => Tag::secondary().xsmall().child(source_health_label(&src.health)),
+                };
+
+                source_rows = source_rows.child(
+                    h_flex()
+                        .w_full()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .overflow_hidden()
+                                .gap(px(2.0))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(div().text_sm().font_semibold().child(src.config.name.clone()))
+                                        .child(
+                                            Tag::secondary()
+                                                .xsmall()
+                                                .outline()
+                                                .child(source_kind_label(src.config.kind)),
+                                        )
+                                        .child(health_tag),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(src.config.url.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .when(needs_login, |el| {
+                                    let sid_l = sid.clone();
+                                    el.child(
+                                        Button::new(SharedString::from(format!("set-login-{sid_l}")))
+                                            .primary()
+                                            .xsmall()
+                                            .label("登录")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.trigger_smb_login(sid_l.clone(), false, cx);
+                                            })),
+                                    )
+                                })
+                                .when(has_conflict, |el| {
+                                    let sid_c = sid.clone();
+                                    el.child(
+                                        Button::new(SharedString::from(format!("set-fix-{sid_c}")))
+                                            .danger()
+                                            .xsmall()
+                                            .label("清冲突重连")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.trigger_smb_login(sid_c.clone(), true, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!("rm-src-{sid_rm}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Delete)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let eng = Arc::clone(&this.engine);
+                                            let id = sid_rm.clone();
+                                            this.tokio.spawn(async move {
+                                                let _ = eng.remove_source(&id).await;
+                                                let _ = eng.refresh_catalog().await;
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            }
         }
 
-        let kind_btn = |id: &'static str, label: &'static str, kind: SourceKind| {
+        let kind_btn = |id: &'static str, icon: IconName, label: &'static str, kind: SourceKind| {
             let mut b = Button::new(id)
                 .small()
+                .icon(icon)
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.new_source_kind = kind;
@@ -2523,12 +2882,23 @@ impl DrydockApp {
         let root_browse = self.install_root_input.clone();
         let src_url_browse = self.new_source_url.clone();
         let ui_cfg = &self.snapshot.config.ui;
+        let is_dark = ui_cfg.theme == ThemePreference::Dark;
 
         v_flex()
             .w_full()
             .gap_4()
-            .child(div().text_lg().font_bold().child("设置与分发源"))
-            // Desktop & Quick Launcher card
+            .child(
+                v_flex()
+                    .gap(px(2.0))
+                    .child(div().text_xl().font_bold().child("设置与分发源"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("配置多源分发仓库、全局快速启动快捷键、系统托盘行为与默认安装目录。"),
+                    ),
+            )
+            // Card 1: Sources (most frequently configured first!)
             .child(
                 v_flex()
                     .w_full()
@@ -2538,14 +2908,205 @@ impl DrydockApp {
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
-                    .child(div().text_base().font_semibold().child("快速启动器、托盘与外观"))
+                    .child(div().text_base().font_semibold().child("分发源管理（支持多源并行合并）"))
+                    .child(source_rows)
+                    .child(
+                        v_flex()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .gap_2()
+                            .child(div().text_sm().font_semibold().child("新增分发源"))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(kind_btn(
+                                        "kind-smb",
+                                        IconName::Network,
+                                        "SMB 内网共享",
+                                        SourceKind::Smb,
+                                    ))
+                                    .child(kind_btn(
+                                        "kind-http",
+                                        IconName::Globe,
+                                        "HTTP / HTTPS",
+                                        SourceKind::Http,
+                                    ))
+                                    .child(kind_btn(
+                                        "kind-local",
+                                        IconName::Folder,
+                                        "本地目录",
+                                        SourceKind::Local,
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().w(px(190.0)).child(Input::new(&self.new_source_name)))
+                                    .child(div().flex_1().child(Input::new(&self.new_source_url)))
+                                    .when(self.new_source_kind == SourceKind::Local, |el| {
+                                        el.child(
+                                            Button::new("browse-local-src")
+                                                .outline()
+                                                .small()
+                                                .icon(IconName::FolderOpen)
+                                                .label("浏览...")
+                                                .on_click(cx.listener(move |_, _, window, cx| {
+                                                    Self::browse_folder_into(
+                                                        src_url_browse.clone(),
+                                                        "选择本地分发源目录",
+                                                        None,
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("add-source")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label("添加并刷新")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_new_source(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            // Card 2: Directory & Download concurrency
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .child(div().text_base().font_semibold().child("安装目录与下载并发"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{mode_desc} · 当前默认根目录：{resolved_install_root}")),
+                    )
                     .child(
                         h_flex()
-                            .gap_4()
-                            .flex_wrap()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.install_root_input)))
                             .child(
-                                Checkbox::new("cfg-close-tray")
-                                    .label("点击关闭按钮时最小化到系统托盘")
+                                Button::new("browse-install-root")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label("浏览...")
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        Self::browse_folder_into(
+                                            root_browse.clone(),
+                                            "选择默认安装根目录",
+                                            None,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("save-install-root")
+                                    .primary()
+                                    .small()
+                                    .label("保存目录")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_paths_settings(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(div().text_sm().font_semibold().child("最大并发下载数"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("内网 SMB / 千兆局域网建议保持 2~4 线程"),
+                                    ),
+                            )
+                            .child(concurrency_row),
+                    ),
+            )
+            // Card 3: Quick Launcher, Tray & Appearance
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .child(div().text_base().font_semibold().child("快速启动器、系统托盘与外观"))
+                    // Row: Theme
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(cx.theme().background)
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(div().text_sm().font_semibold().child("深色主题模式"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("支持深色舰桥风与浅色明亮风实时切换"),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("cfg-dark-theme")
+                                    .accessibility_label("深色主题模式")
+                                    .checked(is_dark)
+                                    .on_change(cx.listener(|this, _, window, cx| {
+                                        this.toggle_theme(window, cx);
+                                    })),
+                            ),
+                    )
+                    // Row: Close to tray
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(cx.theme().background)
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(div().text_sm().font_semibold().child("关闭主窗口时最小化到系统托盘"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("保持后台极低占用驻留，随时通过全局快捷键秒唤出启动器"),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("cfg-close-tray")
+                                    .accessibility_label("关闭时最小化到系统托盘")
                                     .checked(ui_cfg.close_to_tray)
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         let mut ui = this.snapshot.config.ui.clone();
@@ -2556,10 +3117,30 @@ impl DrydockApp {
                                         });
                                         cx.notify();
                                     })),
+                            ),
+                    )
+                    // Row: Index Start Menu
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(cx.theme().background)
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(div().text_sm().font_semibold().child("自动索引 Windows 开始菜单应用"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("将本机已安装的软件纳入快速启动器，支持中文全拼与首字母搜索"),
+                                    ),
                             )
                             .child(
-                                Checkbox::new("cfg-index-sm")
-                                    .label("自动索引 Windows 开始菜单应用（支持拼音搜索）")
+                                Switch::new("cfg-index-sm")
+                                    .accessibility_label("自动索引开始菜单应用")
                                     .checked(ui_cfg.index_start_menu)
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         let mut ui = this.snapshot.config.ui.clone();
@@ -2572,20 +3153,33 @@ impl DrydockApp {
                                     })),
                             ),
                     )
+                    // Row: Hotkey
                     .child(
                         v_flex()
+                            .p_3()
                             .gap_2()
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("全局快速启动快捷键："))
+                            .rounded_lg()
+                            .bg(cx.theme().background)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_sm().font_semibold().child("快速启动全局快捷键"))
+                                    .when(!ui_cfg.quick_launch_hotkey.is_empty(), |el| {
+                                        el.child(Kbd::label(ui_cfg.quick_launch_hotkey.clone()))
+                                    }),
+                            )
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(div().w(px(240.0)).child(Input::new(&self.hotkey_input)))
+                                    .flex_wrap()
+                                    .child(div().w(px(220.0)).child(Input::new(&self.hotkey_input)))
                                     .child(
                                         Button::new("save-hotkey")
                                             .primary()
                                             .small()
-                                            .label("应用快捷键")
+                                            .label("应用")
                                             .on_click(cx.listener(|this, _, _, cx| this.save_hotkey(cx))),
                                     )
                                     .child(
@@ -2613,122 +3207,6 @@ impl DrydockApp {
                                             .label("Ctrl+Shift+Space")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.set_hotkey_preset("Ctrl+Shift+Space", window, cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
-            // Directory & Mode card
-            .child(
-                v_flex()
-                    .w_full()
-                    .p_4()
-                    .gap_3()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(div().text_base().font_semibold().child("运行模式与默认安装目录"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(mode_desc),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("当前解析后的默认安装根目录：{resolved_install_root}")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.install_root_input)))
-                            .child(
-                                Button::new("browse-install-root")
-                                    .outline()
-                                    .small()
-                                    .label("浏览...")
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        Self::browse_folder_into(
-                                            root_browse.clone(),
-                                            "选择默认安装根目录",
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("save-install-root")
-                                    .primary()
-                                    .small()
-                                    .label("保存根目录")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_paths_settings(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(div().text_sm().child("最大并发下载数："))
-                            .child(concurrency_row),
-                    ),
-            )
-            // Sources card
-            .child(
-                v_flex()
-                    .w_full()
-                    .p_4()
-                    .gap_3()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(div().text_base().font_semibold().child("分发源（支持多源并行合并展示）"))
-                    .child(source_rows)
-                    .child(
-                        v_flex()
-                            .pt_2()
-                            .gap_2()
-                            .child(div().text_sm().font_semibold().child("新增分发源"))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(kind_btn("kind-smb", "SMB 内网共享", SourceKind::Smb))
-                                    .child(kind_btn("kind-http", "HTTP / HTTPS", SourceKind::Http))
-                                    .child(kind_btn("kind-local", "本地目录", SourceKind::Local)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().w(px(190.0)).child(Input::new(&self.new_source_name)))
-                                    .child(div().flex_1().child(Input::new(&self.new_source_url)))
-                                    .when(self.new_source_kind == SourceKind::Local, |el| {
-                                        el.child(
-                                            Button::new("browse-local-src")
-                                                .outline()
-                                                .small()
-                                                .label("浏览...")
-                                                .on_click(cx.listener(move |_, _, window, cx| {
-                                                    Self::browse_folder_into(
-                                                        src_url_browse.clone(),
-                                                        "选择本地分发源目录",
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("add-source")
-                                            .primary()
-                                            .small()
-                                            .label("添加并刷新")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.add_new_source(cx);
                                             })),
                                     ),
                             ),
@@ -2771,23 +3249,7 @@ impl Render for DrydockApp {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .px_2()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(img(Arc::clone(&self.brand_icon)).size(px(16.0)).rounded_sm())
-                                .child(div().text_sm().font_semibold().child("Drydock Launcher")),
-                        ),
-                ),
-            )
+            .child(self.render_titlebar(cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -2799,17 +3261,25 @@ impl Render for DrydockApp {
                             .id("main-scroll")
                             .flex_1()
                             .h_full()
-                            .p_5()
-                            .gap_4()
-                            .overflow_y_scroll()
-                            .child(self.render_banners(cx))
-                            .when_some(self.install_dialog.as_ref(), |el, dlg| {
-                                el.child(self.render_install_panel(dlg, cx))
-                            })
-                            .when_some(self.relocate_dialog.as_ref(), |el, dlg| {
-                                el.child(self.render_relocate_panel(dlg, cx))
-                            })
-                            .child(body),
+                            .px_6()
+                            .py_5()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(980.0))
+                                    .mx_auto()
+                                    .gap_4()
+                                    .pb_6()
+                                    .child(self.render_banners(cx))
+                                    .when_some(self.install_dialog.as_ref(), |el, dlg| {
+                                        el.child(self.render_install_panel(dlg, cx))
+                                    })
+                                    .when_some(self.relocate_dialog.as_ref(), |el, dlg| {
+                                        el.child(self.render_relocate_panel(dlg, cx))
+                                    })
+                                    .child(body),
+                            ),
                     ),
             )
     }

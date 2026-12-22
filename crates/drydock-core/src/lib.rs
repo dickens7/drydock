@@ -192,4 +192,35 @@ mod tests {
         assert_eq!(fs::read(new_loc.join("user-config.ini")).unwrap(), b"theme=dark");
         assert!(!installed_dir.exists());
     }
+
+    #[test]
+    fn uninstall_on_protected_dir_preserves_launcher_and_siblings() {
+        let root = TempDir::new().unwrap();
+        let layout = PathLayout::portable(root.path().to_path_buf());
+        fs::write(root.path().join("drydock.exe"), b"launcher").unwrap();
+        fs::write(root.path().join("free-unity-hub.exe"), b"app").unwrap();
+        fs::write(root.path().join("keep.txt"), b"important").unwrap();
+
+        let mut state = drydock_manifest::LocalState::default();
+        state.installed.insert(
+            "legacy-root-install".to_owned(),
+            drydock_manifest::InstalledEntry {
+                kind: AppKind::Portable,
+                version: "1.0.0".to_owned(),
+                install_dir: drydock_manifest::StoredPath::Absolute {
+                    path: root.path().display().to_string(),
+                },
+                entrypoint_rel: Some("free-unity-hub.exe".to_owned()),
+                installed_at: Utc::now(),
+                source_id: None,
+                modules: Default::default(),
+            },
+        );
+
+        installer::uninstall_app("legacy-root-install", &mut state, &layout).unwrap();
+        assert!(!state.installed.contains_key("legacy-root-install"));
+        assert!(!root.path().join("free-unity-hub.exe").exists());
+        assert!(root.path().join("drydock.exe").exists());
+        assert!(root.path().join("keep.txt").exists());
+    }
 }
