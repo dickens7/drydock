@@ -1,0 +1,133 @@
+use serde::{Deserialize, Serialize};
+
+use crate::CURRENT_SCHEMA_VERSION;
+use crate::error::ManifestError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceKind {
+    Smb,
+    Http,
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: SourceKind,
+    pub url: String,
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_priority() -> u32 {
+    10
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathsConfig {
+    /// Default root directory where newly installed apps and Unity editors are placed.
+    /// In portable mode, relative paths resolve against the portable root.
+    #[serde(default = "default_install_root")]
+    pub default_install_root: String,
+}
+
+fn default_install_root() -> String {
+    "apps".to_owned()
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            default_install_root: default_install_root(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadsConfig {
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+}
+
+fn default_max_concurrent() -> usize {
+    2
+}
+
+impl Default for DownloadsConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: default_max_concurrent(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    #[serde(default = "default_channel")]
+    pub channel: String,
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+}
+
+fn default_channel() -> String {
+    "stable".to_owned()
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            channel: default_channel(),
+            auto_check: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrydockConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub paths: PathsConfig,
+    #[serde(default)]
+    pub downloads: DownloadsConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
+}
+
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
+impl Default for DrydockConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            paths: PathsConfig::default(),
+            downloads: DownloadsConfig::default(),
+            update: UpdateConfig::default(),
+            sources: Vec::new(),
+        }
+    }
+}
+
+impl DrydockConfig {
+    pub fn from_toml_str(text: &str) -> Result<Self, ManifestError> {
+        let mut cfg: Self = toml::from_str(text)?;
+        cfg.downloads.max_concurrent = cfg.downloads.max_concurrent.clamp(1, 4);
+        Ok(cfg)
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, ManifestError> {
+        toml::to_string_pretty(self).map_err(|e| ManifestError::Validation(e.to_string()))
+    }
+}

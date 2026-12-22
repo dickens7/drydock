@@ -1,0 +1,17 @@
+[package]
+name = "drydock-pack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+drydock-core.workspace = true
+drydock-manifest.workspace = true
+semver.workspace = true
+serde_json.workspace = true

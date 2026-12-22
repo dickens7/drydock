@@ -1,0 +1,64 @@
+use drydock_core::TaskPhase;
+use drydock_manifest::{AppKind, ArtifactFormat, SourceKind};
+use drydock_transport::SourceHealth;
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn kind_badge(kind: AppKind, format: Option<ArtifactFormat>) -> &'static str {
+    match kind {
+        AppKind::UnityEditor => "Unity Editor",
+        AppKind::Portable => match format {
+            Some(ArtifactFormat::RawExe) => "单文件 EXE",
+            _ => "绿色便携包",
+        },
+        AppKind::Installer => "静默安装器",
+    }
+}
+
+pub fn source_kind_label(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Smb => "SMB 内网共享",
+        SourceKind::Http => "HTTP / HTTPS",
+        SourceKind::Local => "本地目录",
+    }
+}
+
+pub fn source_health_label(health: &SourceHealth) -> String {
+    match health {
+        SourceHealth::Unknown => "未检测".to_owned(),
+        SourceHealth::Disabled => "已禁用".to_owned(),
+        SourceHealth::Connected => "已连接".to_owned(),
+        SourceHealth::AuthRequired { .. } => "未登录".to_owned(),
+        SourceHealth::CredentialConflict { .. } => "凭据冲突 (1219)".to_owned(),
+        SourceHealth::Unreachable { reason } => format!("不可达: {reason}"),
+    }
+}
+
+pub fn task_phase_label(phase: &TaskPhase) -> &'static str {
+    match phase {
+        TaskPhase::Queued => "排队中",
+        TaskPhase::Downloading => "下载中",
+        TaskPhase::Verifying => "校验 SHA-256",
+        TaskPhase::Extracting => "解压中",
+        TaskPhase::RunningInstaller => "静默安装中",
+        TaskPhase::Finalizing => "收尾写入状态",
+        TaskPhase::Completed => "已完成",
+        TaskPhase::Failed => "失败",
+        TaskPhase::Cancelled => "已取消",
+    }
+}
