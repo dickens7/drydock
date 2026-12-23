@@ -2,7 +2,7 @@
 name = "drydock-helper"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [lints.rust]
 unsafe_code = "deny"
