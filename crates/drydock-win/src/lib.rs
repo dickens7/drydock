@@ -21,6 +21,7 @@ pub use dialogs::{pick_file, pick_file_async, pick_folder, pick_folder_async};
 pub use elevation::{
     BatchExecutionReport, ElevatedBatchPlan, ElevatedStep, ElevatedStepKind, StepOutcome, run_elevated_batch,
 };
+pub use env_detect::{discover_registry_recent_unity_projects, discover_registry_unity_editor_dirs};
 pub use error::WinError;
 pub use file_icon::{extract_file_icon_png, extract_file_icons_batch};
 pub use fs_retry::rename_with_retry;

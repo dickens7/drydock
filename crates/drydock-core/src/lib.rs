@@ -29,8 +29,10 @@ pub use search::{
 };
 pub use unity_projects::{
     DiscoveredUnityProject, ResolvedUnityEditor, UnityEditorOrigin, collect_all_local_unity_editors,
-    discover_unity_hub_editors, effective_project_version, guess_unity_version_from_exe_path,
-    is_unity_project_dir, parse_unity_project_version, scan_unity_projects_in_workspace,
+    discover_local_unity_projects, discover_unity_hub_editors, effective_project_version,
+    guess_unity_version_from_exe_path, is_unity_project_dir, looks_like_unity_version,
+    normalize_unity_version, parse_unity_hub_editors_json, parse_unity_hub_projects_json,
+    parse_unity_project_version, resolve_unity_exe_path, scan_unity_projects_in_workspace,
 };
 pub use updater::{EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable};
 

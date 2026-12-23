@@ -26,8 +26,10 @@ use crate::relocate::relocate_installed_app;
 use crate::search::{PinyinKeys, QuickLaunchItem, QuickLaunchKind};
 use crate::state_store::{load_config, load_state, save_config, save_state};
 use crate::unity_projects::{
-    ResolvedUnityEditor, collect_all_local_unity_editors, discover_unity_hub_editors,
-    effective_project_version, is_unity_project_dir, scan_unity_projects_in_workspace,
+    DiscoveredUnityProject, ResolvedUnityEditor, collect_all_local_unity_editors,
+    discover_local_unity_projects, discover_unity_hub_editors, effective_project_version,
+    guess_unity_version_from_exe_path, is_unity_project_dir, normalize_unity_version, resolve_unity_exe_path,
+    scan_unity_projects_in_workspace,
 };
 use crate::updater::{
     EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable, check_for_launcher_update, download_and_apply_update,
@@ -99,9 +101,9 @@ impl EngineSnapshot {
     /// or cached `ProjectSettings/ProjectVersion.txt` detection).
     pub fn effective_unity_project_version(&self, proj: &UnityProjectConfig) -> Option<String> {
         if let Some(pref) = &proj.preferred_editor_version {
-            let trimmed = pref.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+            let norm = normalize_unity_version(pref);
+            if !norm.is_empty() {
+                return Some(norm);
             }
         }
         self.unity_project_versions.get(&proj.id).cloned()
@@ -255,9 +257,14 @@ impl Engine {
         self.publish_snapshot().await;
     }
 
-    /// Scans local Windows Unity Hub directories and refreshes cached `ProjectVersion.txt` values
-    /// off the UI render thread.
+    /// Scans local Windows Unity Hub / Registry directories and refreshes cached `ProjectVersion.txt`
+    /// values off the UI render thread. On a fresh setup with zero projects configured, also imports
+    /// locally discovered Unity projects automatically.
     pub async fn refresh_unity_editors(&self) {
+        let should_auto_import = self.config.read().await.unity_projects.is_empty();
+        if should_auto_import {
+            let _ = self.auto_discover_unity_projects().await;
+        }
         let projects = self.config.read().await.unity_projects.clone();
         let (discovered, proj_versions) = tokio::task::spawn_blocking(move || {
             let eds = discover_unity_hub_editors();
@@ -1062,17 +1069,39 @@ impl Engine {
         let discovered = tokio::task::spawn_blocking(move || scan_unity_projects_in_workspace(&root))
             .await
             .unwrap_or_default();
+        self.merge_discovered_unity_projects(discovered).await
+    }
 
+    /// Automatically discovers Unity projects known on this machine (Registry recent projects,
+    /// Unity Hub `projects-v1.json`, `projectDir.json`, etc.) and imports any new ones.
+    pub async fn auto_discover_unity_projects(&self) -> Result<usize, CoreError> {
+        let discovered = tokio::task::spawn_blocking(discover_local_unity_projects)
+            .await
+            .unwrap_or_default();
+        self.merge_discovered_unity_projects(discovered).await
+    }
+
+    async fn merge_discovered_unity_projects(
+        &self,
+        discovered: Vec<DiscoveredUnityProject>,
+    ) -> Result<usize, CoreError> {
         let mut cfg = self.config.read().await.clone();
         let mut added = 0usize;
         let base_ts = Utc::now().timestamp_millis();
         for (idx, item) in discovered.into_iter().enumerate() {
             let path_str = item.path.display().to_string();
-            if cfg
-                .unity_projects
-                .iter()
-                .any(|p| p.path.eq_ignore_ascii_case(&path_str))
-            {
+            let norm_key = path_str
+                .trim_end_matches(['\\', '/'])
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            let already_exists = cfg.unity_projects.iter().any(|p| {
+                p.path
+                    .trim_end_matches(['\\', '/'])
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+                    == norm_key
+            });
+            if already_exists {
                 continue;
             }
             cfg.unity_projects.push(UnityProjectConfig {
@@ -1097,7 +1126,7 @@ impl Engine {
         updated.path = sanitize_user_path(&updated.path);
         updated.preferred_editor_version = updated
             .preferred_editor_version
-            .map(|s| s.trim().to_owned())
+            .map(|s| normalize_unity_version(&s))
             .filter(|s| !s.is_empty());
         let mut cfg = self.config.read().await.clone();
         if let Some(slot) = cfg.unity_projects.iter_mut().find(|p| p.id == updated.id) {
@@ -1121,33 +1150,56 @@ impl Engine {
         &self,
         version: String,
         exe_path: String,
-    ) -> Result<(), CoreError> {
-        let version = version.trim().to_owned();
-        let exe_path = sanitize_user_path(&exe_path);
-        if version.is_empty() || exe_path.is_empty() {
+    ) -> Result<String, CoreError> {
+        let raw_exe = sanitize_user_path(&exe_path);
+        if raw_exe.is_empty() {
             return Err(CoreError::InstallFailed(
-                "请填写 Unity 版本号和 Unity.exe 路径".into(),
+                "请填写 Unity.exe 路径或 Unity 安装目录".into(),
             ));
         }
+        let resolved_exe = resolve_unity_exe_path(Path::new(&raw_exe)).ok_or_else(|| {
+            CoreError::InstallFailed(format!(
+                "在 `{raw_exe}` 未找到 Unity.exe，请选择有效的 Unity.exe 或安装目录"
+            ))
+        })?;
+        let norm_ver = {
+            let v = normalize_unity_version(&version);
+            if !v.is_empty() {
+                v
+            } else {
+                guess_unity_version_from_exe_path(&resolved_exe).unwrap_or_default()
+            }
+        };
+        if norm_ver.is_empty() {
+            return Err(CoreError::InstallFailed(
+                "无法从路径自动识别版本号，请填写 Unity 版本号（如 6000.7.1f1）".into(),
+            ));
+        }
+        let exe_str = resolved_exe.display().to_string();
         let mut cfg = self.config.read().await.clone();
         if let Some(existing) = cfg
             .external_unity_editors
             .iter_mut()
-            .find(|e| e.version == version)
+            .find(|e| normalize_unity_version(&e.version) == norm_ver)
         {
-            existing.exe_path = exe_path;
+            existing.version = norm_ver.clone();
+            existing.exe_path = exe_str;
         } else {
-            cfg.external_unity_editors
-                .push(ExternalUnityEditor { version, exe_path });
+            cfg.external_unity_editors.push(ExternalUnityEditor {
+                version: norm_ver.clone(),
+                exe_path: exe_str,
+            });
         }
         self.update_config(cfg).await?;
         self.refresh_file_icons().await;
-        Ok(())
+        Ok(norm_ver)
     }
 
     pub async fn remove_external_unity_editor(&self, version: &str) -> Result<(), CoreError> {
+        let wanted = normalize_unity_version(version);
         let mut cfg = self.config.read().await.clone();
-        cfg.external_unity_editors.retain(|e| e.version != version);
+        cfg.external_unity_editors
+            .retain(|e| normalize_unity_version(&e.version) != wanted);
         self.update_config(cfg).await
     }
 
@@ -1179,9 +1231,17 @@ impl Engine {
             ))
         })?;
 
+        let exe_to_run = resolve_unity_exe_path(&editor.exe_path).ok_or_else(|| {
+            CoreError::InstallFailed(format!(
+                "Unity {} 可执行文件不存在：`{}`，请在编辑器列表中更新 Unity.exe 路径",
+                editor.version,
+                editor.exe_path.display()
+            ))
+        })?;
+
         let mut args = vec!["-projectPath".to_owned(), project.path.clone()];
         args.extend(project.extra_args.clone());
-        open_shell_target(&editor.exe_path, &args, Some(Path::new(&project.path)))?;
+        open_shell_target(&exe_to_run, &args, Some(Path::new(&project.path)))?;
         self.record_launch_key(&format!("unityproj:{project_id}")).await;
         Ok(())
     }

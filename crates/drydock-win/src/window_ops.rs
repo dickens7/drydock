@@ -75,9 +75,24 @@ pub fn open_shell_target(path: &Path, args: &[String], working_dir: Option<&Path
     }
 
     let _ = is_shell_only;
+    if path.is_dir() {
+        return Err(WinError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("启动目标 `{}` 是文件夹而非可执行程序 (.exe)", path.display()),
+        )));
+    }
+    if !path.exists() {
+        return Err(WinError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("找不到可执行文件 `{}`", path.display()),
+        )));
+    }
+
     let mut cmd = Command::new(path);
     cmd.args(args);
-    let effective_wd = working_dir.or_else(|| path.parent());
+    let effective_wd = working_dir
+        .filter(|d| d.is_dir())
+        .or_else(|| path.parent().filter(|d| d.is_dir()));
     if let Some(dir) = effective_wd {
         cmd.current_dir(dir);
     }

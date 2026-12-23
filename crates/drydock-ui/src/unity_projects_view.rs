@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use drydock_core::{
     Engine, EngineSnapshot, ResolvedUnityEditor, UnityEditorOrigin, collect_all_local_unity_editors,
-    guess_unity_version_from_exe_path, matches_pinyin_query,
+    guess_unity_version_from_exe_path, matches_pinyin_query, normalize_unity_version,
 };
 use drydock_manifest::{AppKind, UnityProjectConfig, sanitize_user_path};
 use drydock_win::{pick_file_async, pick_folder_async};
@@ -67,8 +67,9 @@ impl UnityProjectsView {
         let snapshot = engine.snapshot();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索项目名称、拼音、Unity 版本号或备注..."));
-        let ext_ver_input = cx.new(|cx| InputState::new(window, cx).placeholder("版本号，如 2022.3.50f1"));
-        let ext_exe_input = cx.new(|cx| InputState::new(window, cx).placeholder("本机已有 Unity.exe 路径"));
+        let ext_ver_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("版本号（可自动识别，如 6000.7.1f1）"));
+        let ext_exe_input = cx.new(|cx| InputState::new(window, cx).placeholder("Unity.exe 路径或安装目录"));
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -165,6 +166,27 @@ impl UnityProjectsView {
         .detach();
     }
 
+    fn auto_discover_projects(&mut self, cx: &mut Context<Self>) {
+        let eng = Arc::clone(&self.engine);
+        self.tokio.spawn(async move {
+            eng.refresh_unity_editors().await;
+            match eng.auto_discover_unity_projects().await {
+                Ok(count) if count > 0 => {
+                    eng.set_notice(Some(format!("本机自动发现完成：新导入 {count} 个 Unity 项目")))
+                        .await;
+                }
+                Ok(_) => {
+                    eng.set_notice(Some("已刷新本机 Unity 编辑器与项目列表（无新增项目）".into()))
+                        .await;
+                }
+                Err(e) => {
+                    eng.set_notice(Some(format!("自动发现本机项目失败: {e}"))).await;
+                }
+            }
+        });
+        cx.notify();
+    }
+
     fn browse_external_unity_exe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = pick_file_async("选择本机已有的 Unity.exe", "Unity Editor", &["exe"], None);
         cx.spawn_in(window, async move |this, cx| {
@@ -175,9 +197,7 @@ impl UnityProjectsView {
                 let p_str = path.display().to_string();
                 view.ext_exe_input
                     .update(cx, |s, cx| s.set_value(p_str, window, cx));
-                if view.ext_ver_input.read(cx).value().trim().is_empty()
-                    && let Some(ver) = guess_unity_version_from_exe_path(&path)
-                {
+                if let Some(ver) = guess_unity_version_from_exe_path(&path) {
                     view.ext_ver_input
                         .update(cx, |s, cx| s.set_value(ver, window, cx));
                 }
@@ -190,7 +210,7 @@ impl UnityProjectsView {
     fn submit_external_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ver = self.ext_ver_input.read(cx).value().trim().to_owned();
         let exe = sanitize_user_path(&self.ext_exe_input.read(cx).value());
-        if ver.is_empty() || exe.is_empty() {
+        if exe.is_empty() {
             return;
         }
         self.ext_ver_input
@@ -199,8 +219,10 @@ impl UnityProjectsView {
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         let eng = Arc::clone(&self.engine);
         self.tokio.spawn(async move {
-            match eng.add_external_unity_editor(ver.clone(), exe).await {
-                Ok(()) => eng.set_notice(Some(format!("已登记本机 Unity {ver}"))).await,
+            match eng.add_external_unity_editor(ver, exe).await {
+                Ok(norm_ver) => {
+                    eng.set_notice(Some(format!("已登记本机 Unity {norm_ver}"))).await;
+                }
                 Err(e) => eng.set_notice(Some(format!("登记 Unity 失败: {e}"))).await,
             }
         });
@@ -258,10 +280,14 @@ impl UnityProjectsView {
     }
 
     fn find_repo_unity_app_id(&self, wanted_version: &str) -> Option<String> {
+        let norm_wanted = normalize_unity_version(wanted_version);
         self.snapshot
             .catalog_apps
             .iter()
-            .find(|e| e.summary.kind == AppKind::UnityEditor && e.summary.latest_version == wanted_version)
+            .find(|e| {
+                e.summary.kind == AppKind::UnityEditor
+                    && normalize_unity_version(&e.summary.latest_version) == norm_wanted
+            })
             .map(|e| e.summary.id.clone())
     }
 
@@ -584,7 +610,7 @@ impl UnityProjectsView {
             version_switcher = version_switcher.child(auto_btn);
 
             for ed in editors {
-                let active = proj.preferred_editor_version.as_deref() == Some(ed.version.as_str());
+                let active = is_overridden && wanted.as_deref() == Some(ed.version.as_str());
                 let p_clone = proj.clone();
                 let v_clone = ed.version.clone();
                 let mut b = Button::new(SharedString::from(format!("uproj-ver-{pid}-{}", ed.version)))
@@ -912,6 +938,16 @@ impl Render for UnityProjectsView {
                                     .label("添加项目")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_single_project(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("up-auto-discover")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label("自动发现")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.auto_discover_projects(cx);
                                     })),
                             )
                             .child(
