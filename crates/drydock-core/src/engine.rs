@@ -28,8 +28,8 @@ use crate::state_store::{load_config, load_state, save_config, save_state};
 use crate::unity_projects::{
     DiscoveredUnityProject, ResolvedUnityEditor, collect_all_local_unity_editors,
     discover_local_unity_projects, discover_unity_hub_editors, effective_project_version,
-    guess_unity_version_from_exe_path, is_unity_project_dir, normalize_unity_version, resolve_unity_exe_path,
-    scan_unity_projects_in_workspace,
+    guess_unity_version_from_exe_path, is_unity_project_dir, looks_like_unity_version,
+    normalize_unity_version, resolve_unity_exe_path, scan_unity_projects_in_workspace,
 };
 use crate::updater::{
     EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable, check_for_launcher_update, download_and_apply_update,
@@ -258,13 +258,8 @@ impl Engine {
     }
 
     /// Scans local Windows Unity Hub / Registry directories and refreshes cached `ProjectVersion.txt`
-    /// values off the UI render thread. On a fresh setup with zero projects configured, also imports
-    /// locally discovered Unity projects automatically.
+    /// values off the UI render thread.
     pub async fn refresh_unity_editors(&self) {
-        let should_auto_import = self.config.read().await.unity_projects.is_empty();
-        if should_auto_import {
-            let _ = self.auto_discover_unity_projects().await;
-        }
         let projects = self.config.read().await.unity_projects.clone();
         let (discovered, proj_versions) = tokio::task::spawn_blocking(move || {
             let eds = discover_unity_hub_editors();
@@ -1040,10 +1035,11 @@ impl Engine {
             .unwrap_or_else(|| path_str.clone());
 
         let mut cfg = self.config.read().await.clone();
+        let path_key = normalize_project_path(&path_str);
         if let Some(existing) = cfg
             .unity_projects
             .iter()
-            .find(|p| p.path.eq_ignore_ascii_case(&path_str))
+            .find(|p| normalize_project_path(&p.path) == path_key)
             .cloned()
         {
             return Ok(existing);
@@ -1090,17 +1086,11 @@ impl Engine {
         let base_ts = Utc::now().timestamp_millis();
         for (idx, item) in discovered.into_iter().enumerate() {
             let path_str = item.path.display().to_string();
-            let norm_key = path_str
-                .trim_end_matches(['\\', '/'])
-                .replace('/', "\\")
-                .to_ascii_lowercase();
-            let already_exists = cfg.unity_projects.iter().any(|p| {
-                p.path
-                    .trim_end_matches(['\\', '/'])
-                    .replace('/', "\\")
-                    .to_ascii_lowercase()
-                    == norm_key
-            });
+            let norm_key = normalize_project_path(&path_str);
+            let already_exists = cfg
+                .unity_projects
+                .iter()
+                .any(|p| normalize_project_path(&p.path) == norm_key);
             if already_exists {
                 continue;
             }
@@ -1128,6 +1118,15 @@ impl Engine {
             .preferred_editor_version
             .map(|s| normalize_unity_version(&s))
             .filter(|s| !s.is_empty());
+        if updated
+            .preferred_editor_version
+            .as_deref()
+            .is_some_and(|version| !looks_like_unity_version(version))
+        {
+            return Err(CoreError::InstallFailed(
+                "Unity 版本格式无效，请选择检测到的编辑器版本".into(),
+            ));
+        }
         let mut cfg = self.config.read().await.clone();
         if let Some(slot) = cfg.unity_projects.iter_mut().find(|p| p.id == updated.id) {
             *slot = updated;
@@ -1170,9 +1169,9 @@ impl Engine {
                 guess_unity_version_from_exe_path(&resolved_exe).unwrap_or_default()
             }
         };
-        if norm_ver.is_empty() {
+        if !looks_like_unity_version(&norm_ver) {
             return Err(CoreError::InstallFailed(
-                "无法从路径自动识别版本号，请填写 Unity 版本号（如 6000.7.1f1）".into(),
+                "无法识别有效的 Unity 版本号，请填写版本号（如 6000.7.1f1）".into(),
             ));
         }
         let exe_str = resolved_exe.display().to_string();
@@ -1333,6 +1332,13 @@ impl Engine {
         }
         self.publish_snapshot().await;
     }
+}
+
+fn normalize_project_path(path: &str) -> String {
+    path.trim()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase()
 }
 
 /// Builds the unified searchable Quick Launcher item list (Unity projects, Drydock installed apps,

@@ -189,7 +189,10 @@ impl PackagerView {
                 .await
                 .unwrap_or_else(|e| Err(format!("后台任务异常: {e}")));
             if res.is_ok() {
-                let _ = eng.refresh_catalog().await;
+                let refresh_engine = Arc::clone(&eng);
+                let _ = tokio
+                    .spawn(async move { refresh_engine.refresh_catalog().await })
+                    .await;
             }
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;

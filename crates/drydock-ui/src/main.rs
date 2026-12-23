@@ -109,11 +109,16 @@ fn main() {
         }
     };
 
-    let engine = match Engine::open(layout) {
-        Ok(eng) => eng,
-        Err(e) => {
-            eprintln!("failed to initialize Drydock engine: {e}");
-            return;
+    let engine = {
+        // SourceManager may construct reqwest transports. Keep that construction inside
+        // the Tokio reactor context so transport resources are dropped safely as well.
+        let _runtime_guard = runtime.enter();
+        match Engine::open(layout) {
+            Ok(eng) => eng,
+            Err(e) => {
+                eprintln!("failed to initialize Drydock engine: {e}");
+                return;
+            }
         }
     };
 

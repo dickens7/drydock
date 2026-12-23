@@ -39,8 +39,10 @@ pub fn normalize_unity_version(raw: &str) -> String {
         Some(idx) => trimmed[..idx].trim(),
         None => trimmed,
     };
-    if without_rev.len() > 5 && without_rev[..5].eq_ignore_ascii_case("unity") {
-        let rest = without_rev[5..].trim_start_matches([' ', '-', '_', ':']);
+    if let Some((prefix, suffix)) = without_rev.split_at_checked(5)
+        && prefix.eq_ignore_ascii_case("unity")
+    {
+        let rest = suffix.trim_start_matches([' ', '-', '_', ':']);
         if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
             return rest.to_owned();
         }
@@ -224,13 +226,33 @@ pub fn discover_local_unity_projects() -> Vec<DiscoveredUnityProject> {
         if !is_unity_project_dir(&dir) {
             continue;
         }
-        let key = dir.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let key = normalize_project_path(&dir.to_string_lossy());
         if seen_keys.insert(key) {
             out.push(build_discovered_project(&dir));
         }
     }
     out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
+}
+
+fn normalize_project_path(path: &str) -> String {
+    path.trim()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod path_normalization_tests {
+    use super::normalize_project_path;
+
+    #[test]
+    fn normalizes_slashes_and_trailing_separators() {
+        assert_eq!(
+            normalize_project_path(r"D:/Unity/Projects/Game/"),
+            normalize_project_path(r"d:\unity\projects\game")
+        );
+    }
 }
 
 /// Parses project paths from Unity Hub `projects-v1.json` (or compatible JSON structures).

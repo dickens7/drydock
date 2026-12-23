@@ -14,6 +14,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -169,8 +170,9 @@ impl UnityProjectsView {
     fn auto_discover_projects(&mut self, cx: &mut Context<Self>) {
         let eng = Arc::clone(&self.engine);
         self.tokio.spawn(async move {
+            let discovered = eng.auto_discover_unity_projects().await;
             eng.refresh_unity_editors().await;
-            match eng.auto_discover_unity_projects().await {
+            match discovered {
                 Ok(count) if count > 0 => {
                     eng.set_notice(Some(format!("本机自动发现完成：新导入 {count} 个 Unity 项目")))
                         .await;
@@ -274,7 +276,12 @@ impl UnityProjectsView {
         proj.notes = edit.notes_input.read(cx).value().trim().to_owned();
         let eng = Arc::clone(&self.engine);
         self.tokio.spawn(async move {
-            let _ = eng.update_unity_project(proj).await;
+            if let Err(error) = eng.update_unity_project(proj).await {
+                eng.set_notice(Some(format!("保存 Unity 项目配置失败: {error}")))
+                    .await;
+            } else {
+                eng.set_notice(Some("Unity 项目配置已保存".to_owned())).await;
+            }
         });
         cx.notify();
     }
@@ -380,7 +387,14 @@ impl UnityProjectsView {
                                                 let eng = Arc::clone(&this.engine);
                                                 let v = ver_rm.clone();
                                                 this.tokio.spawn(async move {
-                                                    let _ = eng.remove_external_unity_editor(&v).await;
+                                                    if let Err(error) =
+                                                        eng.remove_external_unity_editor(&v).await
+                                                    {
+                                                        eng.set_notice(Some(format!(
+                                                            "移除 Unity 编辑器失败: {error}"
+                                                        )))
+                                                        .await;
+                                                    }
                                                 });
                                                 cx.notify();
                                             })),
@@ -870,6 +884,16 @@ impl Render for UnityProjectsView {
 
         let mut list = v_flex().w_full().gap_3();
         if filtered.is_empty() {
+            let (empty_title, empty_detail) = if self.snapshot.config.unity_projects.is_empty() {
+                (
+                    "还没有导入 Unity 项目",
+                    "添加项目、扫描工作区，或从本机 Unity Hub 自动发现。",
+                )
+            } else if !self.search_query.trim().is_empty() {
+                ("没有匹配的 Unity 项目", "试试其他名称、路径、备注或版本号。")
+            } else {
+                ("当前筛选条件下没有项目", "清除版本筛选以查看全部项目。")
+            };
             list = list.child(
                 v_flex()
                     .w_full()
@@ -886,16 +910,13 @@ impl Render for UnityProjectsView {
                             .large()
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(div().text_base().font_semibold().child(
-                        if self.snapshot.config.unity_projects.is_empty() {
-                            "还没有导入 Unity 项目"
-                        } else {
-                            "没有匹配的 Unity 项目"
-                        },
-                    ))
-                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
-                        "支持导入单个项目或批量扫描整个工作区目录，自动匹配对应版本的 Unity 编辑器。",
-                    )),
+                    .child(div().text_base().font_semibold().child(empty_title))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(empty_detail),
+                    ),
             );
         } else {
             for proj in &filtered {
@@ -1026,6 +1047,6 @@ impl Render for UnityProjectsView {
                     .cleanable(true),
             )
             .when_some(version_filter_bar, |el, bar| el.child(bar))
-            .child(list)
+            .child(list.overflow_y_scrollbar())
     }
 }
