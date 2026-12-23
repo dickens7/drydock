@@ -4,6 +4,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopEvent {
     ShowMainWindow,
+    ShowPackagerWindow,
     ToggleQuickLauncher,
     RefreshCatalog,
     LaunchApp(String),

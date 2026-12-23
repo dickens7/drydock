@@ -34,7 +34,7 @@ enum Cmd {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Generate `manifest.json` for a standalone `.exe` or `.zip`/`.tar.zst` portable app
+    /// Publish a portable application from an executable, archive, or installed application directory
     Portable {
         #[arg(long)]
         id: String,
@@ -42,10 +42,11 @@ enum Cmd {
         name: String,
         #[arg(long)]
         version: String,
-        /// Path to `.exe`, `.zip`, or `.tar.zst` artifact
+        /// Path to an application directory, `.exe`, `.zip`, or `.tar.zst` artifact
         #[arg(long)]
         input: PathBuf,
-        /// Target executable name once installed (defaults to input filename for `.exe`)
+        /// Startup executable relative to the app directory, required for directory input
+        /// (defaults to the input filename for `.exe`, or `<id>.exe` for an archive)
         #[arg(long)]
         entrypoint: Option<String>,
         /// Relative default subdirectory under install root (defaults to `Tools/<id>`)

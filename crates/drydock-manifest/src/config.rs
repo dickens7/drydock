@@ -23,6 +23,20 @@ pub struct SourceConfig {
     pub enabled: bool,
 }
 
+pub const BUILTIN_REPOSITORY_ID: &str = "drydock-internal-repo";
+pub const BUILTIN_REPOSITORY_URL: &str = r"\\apksamba.ops.ilongyuan.cn\software\开发工具\drydock-repo";
+
+pub fn builtin_repository_source() -> SourceConfig {
+    SourceConfig {
+        id: BUILTIN_REPOSITORY_ID.to_owned(),
+        name: "Drydock 内部仓库".to_owned(),
+        kind: SourceKind::Smb,
+        url: BUILTIN_REPOSITORY_URL.to_owned(),
+        priority: 5,
+        enabled: true,
+    }
+}
+
 fn default_priority() -> u32 {
     10
 }
@@ -205,7 +219,7 @@ impl Default for DrydockConfig {
             downloads: DownloadsConfig::default(),
             update: UpdateConfig::default(),
             ui: UiConfig::default(),
-            sources: Vec::new(),
+            sources: vec![builtin_repository_source()],
             custom_apps: Vec::new(),
             hidden_start_menu_ids: Vec::new(),
             pinned_quick_keys: Vec::new(),

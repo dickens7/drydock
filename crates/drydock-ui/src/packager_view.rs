@@ -6,7 +6,7 @@ use drydock_core::packager::{
     pack_unity,
 };
 use drydock_core::{Engine, to_pinyin_forms};
-use drydock_manifest::{SourceKind, sanitize_user_path};
+use drydock_manifest::{BUILTIN_REPOSITORY_ID, SourceKind, sanitize_user_path};
 use drydock_win::{pick_file_async, pick_folder_async};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme;
@@ -64,6 +64,8 @@ pub struct PackagerView {
 
     // Portable form
     p_input: Entity<InputState>,
+    p_directory: bool,
+    p_entrypoint: Entity<InputState>,
     p_id: Entity<InputState>,
     p_name: Entity<InputState>,
     p_version: Entity<InputState>,
@@ -105,7 +107,8 @@ impl PackagerView {
             .config
             .sources
             .iter()
-            .find(|s| matches!(s.kind, SourceKind::Local | SourceKind::Smb));
+            .filter(|s| s.enabled && matches!(s.kind, SourceKind::Local | SourceKind::Smb))
+            .min_by_key(|s| (s.id != BUILTIN_REPOSITORY_ID, s.priority));
         let prefill_repo_dir = default_fs_source.map(|s| s.url.as_str()).unwrap_or("");
         let prefill_repo_name = default_fs_source
             .map(|s| s.name.as_str())
@@ -129,6 +132,8 @@ impl PackagerView {
             tokio,
             tab: PackTab::Portable,
             p_input: mk("选择或粘贴 .exe / .zip / .tar.zst 路径", "", window, cx),
+            p_directory: false,
+            p_entrypoint: mk("相对应用目录的路径，如 bin/App.exe", "", window, cx),
             p_id: mk("小写字母/数字/连字符，如 free-unity-hub", "", window, cx),
             p_name: mk("应用显示名称（支持中文）", "", window, cx),
             p_version: mk("例如 1.0.0", "1.0.0", window, cx),
@@ -178,7 +183,7 @@ impl PackagerView {
             return;
         }
         self.busy = true;
-        self.output_log = Some((true, "正在后台计算 SHA-256 并生成清单，请稍候...".into()));
+        self.output_log = Some((true, "正在处理文件并生成仓库清单…".into()));
         cx.notify();
 
         let tokio = self.tokio.clone();
@@ -188,12 +193,7 @@ impl PackagerView {
                 .spawn_blocking(work)
                 .await
                 .unwrap_or_else(|e| Err(format!("后台任务异常: {e}")));
-            if res.is_ok() {
-                let refresh_engine = Arc::clone(&eng);
-                let _ = tokio
-                    .spawn(async move { refresh_engine.refresh_catalog().await })
-                    .await;
-            }
+            let succeeded = res.is_ok();
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
                 view.output_log = Some(match res {
@@ -202,6 +202,14 @@ impl PackagerView {
                 });
                 cx.notify();
             });
+            if succeeded {
+                tokio.spawn(async move {
+                    if let Err(error) = eng.refresh_catalog().await {
+                        eng.set_notice(Some(format!("文件已生成，刷新应用列表失败：{error}")))
+                            .await;
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -213,12 +221,24 @@ impl PackagerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial = sanitize_user_path(&target.read(cx).value());
+        let current = sanitize_user_path(&target.read(cx).value());
+        let initial = if target == self.p_entrypoint && self.p_directory {
+            PathBuf::from(sanitize_user_path(&self.p_input.read(cx).value()))
+                .join(&current)
+                .display()
+                .to_string()
+        } else {
+            current
+        };
         let initial_dir = if initial.is_empty() {
             None
         } else {
             let p = PathBuf::from(&initial);
-            if p.is_dir() {
+            if spec.folder
+                || (target == self.p_entrypoint
+                    && self.p_directory
+                    && self.p_entrypoint.read(cx).value().is_empty())
+            {
                 Some(p)
             } else {
                 p.parent().map(std::path::Path::to_path_buf)
@@ -235,13 +255,30 @@ impl PackagerView {
                 return;
             };
             let _ = this.update_in(cx, |view, window, cx| {
-                let text = path.display().to_string();
+                let text = if target == view.p_entrypoint {
+                    let root = PathBuf::from(sanitize_user_path(&view.p_input.read(cx).value()));
+                    match relative_entrypoint(&root, &path) {
+                        Some(relative) => relative,
+                        None => {
+                            view.output_log = Some((false, "启动文件需要位于所选应用目录内。".into()));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    path.display().to_string()
+                };
                 target.update(cx, |state, cx| {
                     state.set_value(text, window, cx);
                 });
-                if target == view.p_input
-                    && let Some(raw_stem) = path.file_stem().and_then(|s| s.to_str())
-                {
+                if target == view.p_input {
+                    let raw_stem = if view.p_directory {
+                        path.file_name()
+                    } else {
+                        path.file_stem()
+                    }
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
                     let stem = raw_stem.strip_suffix(".tar").unwrap_or(raw_stem);
                     let slug = slugify_id_with_pinyin(stem);
                     if view.p_id.read(cx).value().trim().is_empty() && !slug.is_empty() {
@@ -251,6 +288,19 @@ impl PackagerView {
                         view.p_name
                             .update(cx, |s, cx| s.set_value(stem.to_owned(), window, cx));
                     }
+                    let entrypoint = if !view.p_directory
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    view.p_entrypoint
+                        .update(cx, |state, cx| state.set_value(entrypoint, window, cx));
                 }
                 cx.notify();
             });
@@ -269,6 +319,9 @@ impl PackagerView {
         let repo_dir = sanitize_user_path(&self.p_repo_dir.read(cx).value());
         let repo_name = self.p_repo_name.read(cx).value().trim().to_owned();
         let auto_catalog = self.p_auto_catalog;
+        let directory = self.p_directory;
+        let entrypoint_text = sanitize_user_path(&self.p_entrypoint.read(cx).value());
+        let entrypoint = entrypoint_text;
 
         if input.is_empty() || id.is_empty() || name.is_empty() || version.is_empty() || repo_dir.is_empty() {
             self.output_log = Some((
@@ -278,7 +331,14 @@ impl PackagerView {
             cx.notify();
             return;
         }
-
+        if entrypoint.is_empty() && (directory || !input.to_ascii_lowercase().ends_with(".exe")) {
+            self.output_log = Some((
+                false,
+                "请填写启动文件在应用目录或压缩包内的相对路径，例如 bin/App.exe。".into(),
+            ));
+            cx.notify();
+            return;
+        }
         let tags: Vec<String> = tags_raw
             .split([',', '，', ' '])
             .map(str::trim)
@@ -290,12 +350,25 @@ impl PackagerView {
 
         self.run_bg(
             move || {
+                if directory != PathBuf::from(&input).is_dir() {
+                    return Err(if directory {
+                        "请选择已安装应用的完整目录。".into()
+                    } else {
+                        "请选择应用文件，或切换到“迁入已有应用目录”。".into()
+                    });
+                }
+                let entrypoint = if directory && PathBuf::from(&entrypoint).is_absolute() {
+                    relative_entrypoint(&PathBuf::from(&input), &PathBuf::from(&entrypoint))
+                        .ok_or_else(|| "启动文件需要位于所选应用目录内。".to_owned())?
+                } else {
+                    entrypoint
+                };
                 let manifest = pack_portable(&PortablePackOptions {
                     id: id.clone(),
                     name,
                     version,
                     input: PathBuf::from(input),
-                    entrypoint: None,
+                    entrypoint: (!entrypoint.is_empty()).then_some(entrypoint),
                     subdir: None,
                     category: Some(category),
                     summary: Some(summary),
@@ -471,13 +544,14 @@ impl PackagerView {
         v_flex().gap_1().child(Self::field_label(label, cx)).child(
             h_flex()
                 .gap_2()
-                .child(div().flex_1().child(Input::new(input)))
+                .items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(input).cleanable(true)))
                 .child(
                     Button::new(btn_id)
                         .outline()
                         .small()
                         .icon(icon)
-                        .label("浏览...")
+                        .label("选择")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.browse_into_input(target.clone(), spec, window, cx);
                         })),
@@ -489,19 +563,104 @@ impl PackagerView {
         v_flex()
             .w_full()
             .gap_4()
-            .child(self.path_row(
-                "源文件（单文件 .exe 或绿色压缩包 .zip / .tar.zst）",
-                "pk-browse-input",
-                &self.p_input,
-                BrowseSpec::file("选择要打包的应用文件", "应用包", &["exe", "zip", "zst"]),
-                cx,
-            ))
             .child(
                 h_flex()
                     .gap_3()
+                    .items_center()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::SquareTerminal).text_color(cx.theme().primary))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(div().text_sm().font_semibold().child("发布本机应用"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("选择已有应用目录或分发包，设置启动文件后发布到仓库。路径支持直接粘贴。"),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("pk-source-file")
+                            .small()
+                            .map(|button| if self.p_directory { button.outline() } else { button.primary() })
+                            .icon(IconName::File)
+                            .label("文件 / 压缩包")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.p_directory {
+                                    return;
+                                }
+                                this.p_directory = false;
+                                this.p_input.update(cx, |input, cx| input.set_value("", window, cx));
+                                this.p_entrypoint.update(cx, |input, cx| input.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("pk-source-directory")
+                            .small()
+                            .map(|button| if self.p_directory { button.primary() } else { button.outline() })
+                            .icon(IconName::FolderOpen)
+                            .label("迁入已有应用目录")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.p_directory {
+                                    return;
+                                }
+                                this.p_directory = true;
+                                this.p_input.update(cx, |input, cx| input.set_value("", window, cx));
+                                this.p_entrypoint.update(cx, |input, cx| input.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(self.path_row(
+                if self.p_directory { "已有应用目录" } else { "应用文件（.exe / .zip / .tar.zst）" },
+                "pk-browse-input",
+                &self.p_input,
+                if self.p_directory {
+                    BrowseSpec::folder("选择已安装应用的完整目录")
+                } else {
+                    BrowseSpec::file("选择要打包的应用文件", "应用包", &["exe", "zip", "zst"])
+                },
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .map(|field| if self.p_directory {
+                        field.child(self.path_row("启动文件（应用目录内）", "pk-browse-entrypoint", &self.p_entrypoint,
+                            BrowseSpec::file("选择应用启动文件", "应用程序", &["exe"]), cx))
+                    } else {
+                        field.child(Self::field_label("启动文件相对路径（单文件可留空）", cx))
+                            .child(Input::new(&self.p_entrypoint).cleanable(true))
+                    })
+                    .child(
+                        div().text_xs().text_color(cx.theme().muted_foreground).child(
+                            if self.p_directory {
+                                "会复制整个应用目录生成 ZIP。请先关闭应用，并确认目录内的配置和数据适合分发。依赖注册表或系统服务的应用请使用原安装包。"
+                            } else {
+                                "压缩包需要填写包内启动路径，例如 MyApp/bin/App.exe。"
+                            }
+                        ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w(px(180.0))
                             .gap_1()
                             .child(Self::field_label("应用 ID（支持自动转拼音）", cx))
                             .child(Input::new(&self.p_id)),
@@ -509,6 +668,7 @@ impl PackagerView {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w(px(180.0))
                             .gap_1()
                             .child(Self::field_label("应用显示名称", cx))
                             .child(Input::new(&self.p_name)),
@@ -524,6 +684,7 @@ impl PackagerView {
             .child(
                 h_flex()
                     .gap_3()
+                    .flex_wrap()
                     .child(
                         v_flex()
                             .w(px(200.0))
@@ -562,6 +723,7 @@ impl PackagerView {
                     .justify_between()
                     .items_center()
                     .gap_3()
+                    .flex_wrap()
                     .child(
                         v_flex()
                             .gap(px(2.0))
@@ -611,6 +773,28 @@ impl PackagerView {
         v_flex()
             .w_full()
             .gap_4()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::Cpu).text_color(cx.theme().primary))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(div().text_sm().font_semibold().child("登记 Unity 编辑器分发包"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("选择包含安装程序和模块的目录，扫描后生成可安装清单。"),
+                            ),
+                    ),
+            )
             .child(self.path_row(
                 "Unity 官方安装包目录（包含 UnitySetup64*.exe 及 Android/IL2CPP/SDK/NDK/JDK）",
                 "pk-browse-unity",
@@ -656,6 +840,28 @@ impl PackagerView {
         v_flex()
             .w_full()
             .gap_4()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::RefreshCw).text_color(cx.theme().primary))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(div().text_sm().font_semibold().child("重建仓库索引"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("扫描 apps 目录，生成 catalog.json，可选同步签名。"),
+                            ),
+                    ),
+            )
             .child(self.path_row(
                 "分发源仓库根目录",
                 "pk-browse-cat-repo",
@@ -696,6 +902,28 @@ impl PackagerView {
         v_flex()
             .w_full()
             .gap_4()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::Settings2).text_color(cx.theme().primary))
+                    .child(
+                        v_flex()
+                            .gap(px(2.0))
+                            .child(div().text_sm().font_semibold().child("签发 Drydock 自更新包"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("先生成或选择签名密钥，再填写版本和输出目录。"),
+                            ),
+                    ),
+            )
             .child(
                 v_flex()
                     .gap_3()
@@ -807,6 +1035,36 @@ impl PackagerView {
     }
 }
 
+fn relative_entrypoint(root: &std::path::Path, entrypoint: &std::path::Path) -> Option<String> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let mut entry_components = entrypoint.components();
+    for root_component in root.components() {
+        let entry_component = entry_components.next()?;
+        let root_name = root_component.as_os_str();
+        let entry_name = entry_component.as_os_str();
+        #[cfg(windows)]
+        let matches =
+            root_name.to_string_lossy().to_lowercase() == entry_name.to_string_lossy().to_lowercase();
+        #[cfg(not(windows))]
+        let matches = root_name == entry_name;
+        if !matches {
+            return None;
+        }
+    }
+    let relative = entry_components.as_path();
+    let text = relative.to_str()?;
+    if text.is_empty()
+        || relative
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(text.replace('\\', "/"))
+}
+
 impl Render for PackagerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
@@ -855,7 +1113,7 @@ impl Render for PackagerView {
                     .child(tab_btn(
                         "pk-tab-portable",
                         IconName::SquareTerminal,
-                        "单文件 / 绿色包",
+                        "应用 / 目录迁入",
                         PackTab::Portable,
                     ))
                     .child(tab_btn(
@@ -912,7 +1170,7 @@ impl Render for PackagerView {
                                     div()
                                         .text_xs()
                                         .font_semibold()
-                                        .child(if ok { "执行完成" } else { "操作未成功" }),
+                                        .child(if self.busy { "正在处理" } else if ok { "执行完成" } else { "操作未成功" }),
                                 )
                                 .child(div().text_xs().child(msg)),
                         ),
@@ -946,5 +1204,36 @@ fn slugify_id_with_pinyin(stem: &str) -> String {
         trimmed
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative_entrypoint;
+    use std::path::Path;
+
+    #[test]
+    fn entrypoint_must_be_within_the_application_directory() {
+        assert_eq!(
+            relative_entrypoint(Path::new("apps/tool"), Path::new("apps/tool/bin/app.exe")),
+            Some("bin/app.exe".into())
+        );
+        assert_eq!(
+            relative_entrypoint(Path::new("apps/tool"), Path::new("apps/toolbar/app.exe")),
+            None
+        );
+        assert_eq!(
+            relative_entrypoint(Path::new("apps/tool"), Path::new("apps/tool/../other/app.exe")),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn entrypoint_comparison_accepts_windows_path_casing() {
+        assert_eq!(
+            relative_entrypoint(Path::new(r"D:\Apps\Tool"), Path::new(r"d:\apps\TOOL\bin\App.exe")),
+            Some("bin/App.exe".into())
+        );
     }
 }

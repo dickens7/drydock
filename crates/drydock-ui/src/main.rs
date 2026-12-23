@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use drydock_core::{Engine, PathLayout, build_recent_menu_items};
+use drydock_win::single_instance::InstanceRequest;
 use drydock_win::{
     DesktopEvent, DesktopService, SingleInstanceGuard, cleanup_old_binaries, hide_window_hwnd,
     show_and_focus_hwnd,
@@ -81,15 +82,20 @@ fn main() {
         cleanup_old_binaries(cli.wait_pid);
     }
 
-    let single_guard = match SingleInstanceGuard::acquire() {
+    let instance_request = if cli.pack {
+        InstanceRequest::ShowPackagerWindow
+    } else {
+        InstanceRequest::ShowMainWindow
+    };
+    let single_guard = match SingleInstanceGuard::acquire_with_request(instance_request) {
         Ok(Some(guard)) => Arc::new(Mutex::new(Some(guard))),
         Ok(None) => {
             tracing::info!("another Drydock instance is already running; signalled wakeup and exiting");
             return;
         }
         Err(e) => {
-            tracing::warn!("single-instance guard unavailable: {e}");
-            Arc::new(Mutex::new(None))
+            tracing::error!("failed to acquire or contact the Drydock instance: {e}");
+            return;
         }
     };
 
@@ -131,10 +137,14 @@ fn main() {
     );
     let desktop = Arc::new(desktop_service);
 
-    // Wake up existing window when a second `drydock.exe` is launched.
+    // Forward subsequent launches to the requested page in this instance.
     let wake_tx = desktop_tx.clone();
-    SingleInstanceGuard::spawn_wakeup_listener(move || {
-        let _ = wake_tx.send(DesktopEvent::ShowMainWindow);
+    SingleInstanceGuard::spawn_request_listener(move |request| {
+        let event = match request {
+            InstanceRequest::ShowMainWindow => DesktopEvent::ShowMainWindow,
+            InstanceRequest::ShowPackagerWindow => DesktopEvent::ShowPackagerWindow,
+        };
+        let _ = wake_tx.send(event);
     });
 
     // Keep tray "Recent Apps" submenu synced whenever engine snapshots change.
@@ -243,6 +253,7 @@ fn main() {
         let quitting_ev = Arc::clone(&quitting);
         let hwnd_ev = Arc::clone(&main_hwnd);
         let main_win_ev = Arc::clone(&main_window_handle);
+        let main_ent_ev = Arc::clone(&main_entity);
         let ql_win_ev = Arc::clone(&quick_window_handle);
         let ql_cb_tx_ev = ql_cb_tx.clone();
 
@@ -256,6 +267,18 @@ fn main() {
                         if let Some(wh) = win_opt {
                             let _ = cx.update_window(wh, |_, window, _| {
                                 window.activate_window();
+                            });
+                        }
+                    }
+                    DesktopEvent::ShowPackagerWindow => {
+                        let hwnd = hwnd_ev.load(Ordering::SeqCst);
+                        show_and_focus_hwnd(hwnd);
+                        let win_opt = main_win_ev.lock().ok().and_then(|g| *g);
+                        let ent_opt = main_ent_ev.lock().ok().and_then(|g| g.clone());
+                        if let (Some(wh), Some(ent)) = (win_opt, ent_opt) {
+                            let _ = cx.update_window(wh, |_, window, cx| {
+                                window.activate_window();
+                                ent.update(cx, |app, cx| app.open_packager(window, cx));
                             });
                         }
                     }

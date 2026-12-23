@@ -4,15 +4,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
 use drydock_manifest::{
-    AppManifest, ArtifactFormat, Catalog, CatalogAppSummary, CustomLocalApp, DrydockConfig,
-    ExternalUnityEditor, InstalledEntry, LaunchRecord, LocalState, MAX_MANIFEST_BYTES, SourceConfig,
-    SourceKind, UiConfig, UnityProjectConfig, sanitize_user_path, validate_rel_path,
+    AppManifest, ArtifactFormat, BUILTIN_REPOSITORY_ID, Catalog, CatalogAppSummary, CustomLocalApp,
+    DrydockConfig, ExternalUnityEditor, InstalledEntry, LaunchRecord, LocalState, MAX_MANIFEST_BYTES,
+    SourceConfig, SourceKind, UiConfig, UnityProjectConfig, builtin_repository_source, sanitize_user_path,
+    validate_app_id, validate_rel_path,
 };
 use drydock_transport::{CancelFlag, SourceHealth, SourceManager, SourceStatus, Transport};
 use drydock_win::{
     RecentAppMenuItem, StartMenuApp, extract_file_icons_batch, open_shell_target, scan_start_menu_apps,
 };
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, watch};
 
 use crate::error::CoreError;
@@ -22,7 +24,7 @@ use crate::installer::{
 };
 use crate::paths::PathLayout;
 use crate::pool::{DownloadPool, InstallQueue};
-use crate::relocate::relocate_installed_app;
+use crate::relocate::PreparedRelocation;
 use crate::search::{PinyinKeys, QuickLaunchItem, QuickLaunchKind};
 use crate::state_store::{load_config, load_state, save_config, save_state};
 use crate::unity_projects::{
@@ -37,7 +39,71 @@ use crate::updater::{
 
 const MAX_CATALOG_ICON_BYTES: usize = 512 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Default)]
+struct CatalogMergeState {
+    apps: Vec<CatalogAppEntry>,
+    manifests: BTreeMap<String, AppManifest>,
+    icon_paths: BTreeMap<String, PathBuf>,
+}
+
+struct CatalogRefreshResult {
+    primary_catalog: Option<Catalog>,
+    merged: CatalogMergeState,
+    refreshed_sources: BTreeSet<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_offline_catalogs(
+    merged: &mut CatalogMergeState,
+    previous: CatalogMergeState,
+    enabled_sources: &BTreeSet<String>,
+    refreshed_sources: &BTreeSet<String>,
+    installed_ids: &BTreeSet<String>,
+    has_primary_catalog: bool,
+) {
+    merged
+        .apps
+        .retain(|entry| enabled_sources.contains(&entry.source_id));
+    let mut seen_ids: BTreeSet<String> = merged.apps.iter().map(|entry| entry.summary.id.clone()).collect();
+    for entry in previous.apps {
+        let keep_cached =
+            entry.source_id == "cached" && refreshed_sources.is_empty() && !enabled_sources.is_empty();
+        let keep_offline =
+            enabled_sources.contains(&entry.source_id) && !refreshed_sources.contains(&entry.source_id);
+        if (keep_cached || keep_offline) && seen_ids.insert(entry.summary.id.clone()) {
+            let id = &entry.summary.id;
+            if let Some(manifest) = previous.manifests.get(id) {
+                merged.manifests.insert(id.clone(), manifest.clone());
+            }
+            if let Some(icon) = previous.icon_paths.get(id) {
+                merged.icon_paths.insert(id.clone(), icon.clone());
+            }
+            merged.apps.push(entry);
+        }
+    }
+    for id in installed_ids {
+        if let Some(manifest) = previous.manifests.get(id) {
+            merged
+                .manifests
+                .entry(id.clone())
+                .or_insert_with(|| manifest.clone());
+        }
+    }
+    let offered_ids: BTreeSet<String> = merged.apps.iter().map(|entry| entry.summary.id.clone()).collect();
+    merged
+        .manifests
+        .retain(|id, _| offered_ids.contains(id) || installed_ids.contains(id));
+    merged
+        .icon_paths
+        .retain(|id, _| offered_ids.contains(id) || installed_ids.contains(id));
+    if !has_primary_catalog {
+        merged
+            .apps
+            .retain(|entry| offered_ids.contains(&entry.summary.id));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogAppEntry {
     pub summary: CatalogAppSummary,
     pub source_id: String,
@@ -158,6 +224,8 @@ pub struct Engine {
     last_notice: RwLock<Option<String>>,
     download_pool: DownloadPool,
     install_queue: InstallQueue,
+    app_locks: StdMutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    catalog_refresh_lock: tokio::sync::Mutex<()>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     snapshot_rx: watch::Receiver<EngineSnapshot>,
 }
@@ -165,14 +233,22 @@ pub struct Engine {
 impl Engine {
     pub fn open(layout: PathLayout) -> Result<Arc<Self>, CoreError> {
         layout.ensure_dirs()?;
-        let config = load_config(&layout)?;
+        let mut config = load_config(&layout)?;
+        if !config
+            .sources
+            .iter()
+            .any(|source| source.id == BUILTIN_REPOSITORY_ID)
+        {
+            config.sources.push(builtin_repository_source());
+            save_config(&layout, &config)?;
+        }
         let state = load_state(&layout)?;
         let source_mgr = SourceManager::from_configs(config.sources.clone());
         let statuses = source_mgr.statuses();
         let download_pool = DownloadPool::new(config.downloads.max_concurrent);
 
         let (cached_catalog, cached_apps, cached_manifests, cached_icon_paths, cached_icons) =
-            load_cached_catalog(&layout);
+            load_cached_catalog(&layout, &config, &state);
 
         let initial_snapshot = EngineSnapshot {
             config: config.clone(),
@@ -213,6 +289,8 @@ impl Engine {
             last_notice: RwLock::new(None),
             download_pool,
             install_queue: InstallQueue::new(),
+            app_locks: StdMutex::new(BTreeMap::new()),
+            catalog_refresh_lock: tokio::sync::Mutex::new(()),
             snapshot_tx,
             snapshot_rx,
         }))
@@ -228,6 +306,19 @@ impl Engine {
 
     pub fn snapshot(&self) -> EngineSnapshot {
         self.snapshot_rx.borrow().clone()
+    }
+
+    fn try_lock_app(&self, app_id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, CoreError> {
+        let lock = self
+            .app_locks
+            .lock()
+            .map_err(|_| CoreError::InstallFailed("应用操作锁不可用，请重新启动 Drydock".into()))?
+            .entry(app_id.to_owned())
+            .or_default()
+            .clone();
+        lock.try_lock_owned().map_err(|_| {
+            CoreError::InstallFailed(format!("应用 {app_id} 正在安装、迁移或打包，请等待当前操作完成"))
+        })
     }
 
     async fn publish_snapshot(&self) {
@@ -412,71 +503,122 @@ impl Engine {
     /// Probes all configured sources (without auto-popping SMB dialogs) and merges
     /// `catalog.json` + all app manifests across every connected source in priority order.
     pub async fn refresh_catalog(&self) -> Result<(), CoreError> {
-        let statuses = self.sources.write().await.probe_all().await;
-        let connected = self.sources.read().await.all_connected();
-        if connected.is_empty() {
-            self.record_offline_notice(&statuses).await;
-            self.publish_snapshot().await;
-            self.refresh_file_icons().await;
-            return Ok(());
-        }
+        let _refresh_guard = self.catalog_refresh_lock.lock().await;
+        let (statuses, connected) = {
+            let mut sources = self.sources.write().await;
+            let statuses = sources.probe_all().await;
+            (statuses, sources.all_connected())
+        };
+        let previous = CatalogMergeState {
+            apps: self.catalog_apps.read().await.clone(),
+            manifests: self.manifests.read().await.clone(),
+            icon_paths: self.catalog_icon_paths.read().await.clone(),
+        };
 
         let cache_dir = self.layout.manifests_cache_dir();
         let icons_cache_dir = cache_dir.join("icons");
         let _ = std::fs::create_dir_all(&icons_cache_dir);
-        let mut primary_catalog: Option<Catalog> = None;
-        let mut merged_apps: Vec<CatalogAppEntry> = Vec::new();
-        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-        let mut loaded_manifests: BTreeMap<String, AppManifest> = BTreeMap::new();
-        let mut loaded_icon_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
-        let mut checked_update = false;
+        let refresh = self.load_connected_catalogs(&connected, &cache_dir).await;
+        let mut primary_catalog = refresh.primary_catalog;
+        let mut merged = refresh.merged;
 
-        for (src_cfg, transport) in &connected {
-            let Ok(catalog_bytes) = transport.read_bytes("catalog.json", MAX_MANIFEST_BYTES).await else {
-                continue;
-            };
-            let Ok(cat) = Catalog::from_json_bytes(&catalog_bytes) else {
-                continue;
-            };
-
-            if primary_catalog.is_none() {
-                let _ = std::fs::write(cache_dir.join("catalog.json"), &catalog_bytes);
-                primary_catalog = Some(cat.clone());
-            }
-
-            if !checked_update && cat.launcher.is_some() {
-                self.maybe_check_self_update(transport, &cat).await;
-                checked_update = true;
-            }
-
-            let source_label = if src_cfg.name.trim().is_empty() {
-                cat.repo_name.clone()
-            } else {
-                src_cfg.name.clone()
-            };
-
-            Self::merge_source_apps(
-                src_cfg,
-                transport,
-                &cat,
-                &source_label,
-                &cache_dir,
-                &mut seen_ids,
-                &mut merged_apps,
-                &mut loaded_manifests,
-                &mut loaded_icon_paths,
+        let (enabled_sources, installed_ids) = {
+            let config = self.config.read().await;
+            let state = self.state.read().await;
+            (
+                config
+                    .sources
+                    .iter()
+                    .filter(|source| source.enabled)
+                    .map(|source| source.id.clone())
+                    .collect::<BTreeSet<_>>(),
+                state.installed.keys().cloned().collect::<BTreeSet<_>>(),
             )
-            .await;
+        };
+        merge_offline_catalogs(
+            &mut merged,
+            previous,
+            &enabled_sources,
+            &refresh.refreshed_sources,
+            &installed_ids,
+            primary_catalog.is_some(),
+        );
+        if primary_catalog.is_none() && !merged.apps.is_empty() {
+            primary_catalog = self.catalog.read().await.clone();
         }
-
+        if let Some(catalog) = &mut primary_catalog {
+            catalog.apps = merged.apps.iter().map(|entry| entry.summary.clone()).collect();
+        }
+        let cache = CachedCatalog {
+            catalog: primary_catalog.clone(),
+            apps: merged.apps.clone(),
+        };
+        let cache_path = cache_dir.join("catalog-cache.json");
+        if let Ok(bytes) = serde_json::to_vec(&cache)
+            && let Err(error) = crate::state_store::write_atomic(&cache_path, &bytes)
+        {
+            tracing::warn!(path = %cache_path.display(), "failed to save catalog cache: {error}");
+        }
         *self.catalog.write().await = primary_catalog;
-        *self.catalog_apps.write().await = merged_apps;
-        *self.manifests.write().await = loaded_manifests;
-        *self.catalog_icon_paths.write().await = loaded_icon_paths;
-        *self.last_notice.write().await = None;
+        *self.catalog_apps.write().await = merged.apps;
+        *self.manifests.write().await = merged.manifests;
+        *self.catalog_icon_paths.write().await = merged.icon_paths;
+        if connected.is_empty() {
+            self.record_offline_notice(&statuses).await;
+        } else {
+            *self.last_notice.write().await = None;
+        }
         self.publish_snapshot().await;
         self.refresh_file_icons().await;
         Ok(())
+    }
+
+    async fn load_connected_catalogs(
+        &self,
+        connected: &[(SourceConfig, Arc<dyn Transport>)],
+        cache_dir: &Path,
+    ) -> CatalogRefreshResult {
+        let mut result = CatalogRefreshResult {
+            primary_catalog: None,
+            merged: CatalogMergeState::default(),
+            refreshed_sources: BTreeSet::new(),
+        };
+        let mut seen_ids = BTreeSet::new();
+        let mut checked_update = false;
+        for (source, transport) in connected {
+            let Ok(bytes) = transport.read_bytes("catalog.json", MAX_MANIFEST_BYTES).await else {
+                continue;
+            };
+            let Ok(catalog) = Catalog::from_json_bytes(&bytes) else {
+                continue;
+            };
+            result.refreshed_sources.insert(source.id.clone());
+            if result.primary_catalog.is_none() {
+                result.primary_catalog = Some(catalog.clone());
+            }
+            if !checked_update && catalog.launcher.is_some() {
+                self.maybe_check_self_update(transport, &catalog).await;
+                checked_update = true;
+            }
+            let source_name = if source.name.trim().is_empty() {
+                catalog.repo_name.clone()
+            } else {
+                source.name.clone()
+            };
+            Self::merge_source_apps(
+                source,
+                transport,
+                &catalog,
+                &source_name,
+                cache_dir,
+                &mut seen_ids,
+                &mut result.merged.apps,
+                &mut result.merged.manifests,
+                &mut result.merged.icon_paths,
+            )
+            .await;
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,9 +782,30 @@ impl Engine {
     }
 
     pub async fn remove_source(&self, source_id: &str) -> Result<(), CoreError> {
+        if source_id == BUILTIN_REPOSITORY_ID {
+            return self.set_source_enabled(source_id, false).await;
+        }
         let mut cfg = self.config.read().await.clone();
         cfg.sources.retain(|s| s.id != source_id);
         self.update_config(cfg).await
+    }
+
+    pub async fn set_source_enabled(&self, source_id: &str, enabled: bool) -> Result<(), CoreError> {
+        let mut cfg = self.config.read().await.clone();
+        let source = cfg
+            .sources
+            .iter_mut()
+            .find(|s| s.id == source_id)
+            .ok_or_else(|| CoreError::InstallFailed(format!("未找到仓库源：{source_id}")))?;
+        source.enabled = enabled;
+        self.update_config(cfg).await?;
+        if !enabled {
+            self.catalog_apps
+                .write()
+                .await
+                .retain(|entry| entry.source_id != source_id && entry.source_id != "cached");
+        }
+        self.refresh_catalog().await
     }
 
     pub async fn add_custom_app(&self, mut app: CustomLocalApp) -> Result<(), CoreError> {
@@ -684,8 +847,90 @@ impl Engine {
         self.layout.default_app_dir(&cfg, subdir)
     }
 
+    async fn installed_app_for_packaging(
+        &self,
+        app_id: &str,
+    ) -> Result<(InstalledEntry, AppManifest), CoreError> {
+        let state = self.state.read().await;
+        let entry = state
+            .installed
+            .get(app_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotInstalled(app_id.to_owned()))?;
+        drop(state);
+        let manifests = self.manifests.read().await;
+        let manifest = manifests.get(app_id).cloned().ok_or_else(|| {
+            CoreError::InstallFailed(format!("未找到 {app_id} 的应用清单，先刷新仓库目录再试"))
+        })?;
+        Ok((entry, manifest))
+    }
+
+    pub async fn pack_installed_app_to_repository(&self, app_id: &str) -> Result<PathBuf, CoreError> {
+        validate_app_id(app_id)?;
+        let app_guard = self.try_lock_app(app_id)?;
+        let (entry, manifest) = self.installed_app_for_packaging(app_id).await?;
+        let AppManifest::Portable(mut portable) = manifest else {
+            return Err(CoreError::InstallFailed(
+                "目前支持将 Drydock 管理的绿色应用打包到仓库，系统安装器和 Unity 编辑器需要对应分发包格式"
+                    .into(),
+            ));
+        };
+        if entry.kind != drydock_manifest::AppKind::Portable {
+            return Err(CoreError::InstallFailed(
+                "该应用类型不能作为绿色应用迁移到仓库".into(),
+            ));
+        }
+        if let Some(entrypoint) = entry.entrypoint_rel {
+            portable.entrypoint = entrypoint;
+        }
+        let source_dir = self.layout.resolve_stored_path(&entry.install_dir);
+        let repo = self
+            .config
+            .read()
+            .await
+            .sources
+            .iter()
+            .find(|source| source.id == BUILTIN_REPOSITORY_ID && source.enabled)
+            .cloned()
+            .ok_or_else(|| CoreError::InstallFailed("请先在设置中启用 Drydock 内部仓库".into()))?;
+        if !matches!(repo.kind, SourceKind::Local | SourceKind::Smb) {
+            return Err(CoreError::InstallFailed("迁入仓库需要本地目录或 SMB 仓库".into()));
+        }
+        let repo_root = PathBuf::from(repo.url);
+        let app_dir = repo_root.join("apps").join(app_id);
+        let version = entry.version;
+        let repo_name = repo.name;
+        let manifest_path = tokio::task::spawn_blocking(move || {
+            let _app_guard = app_guard;
+            if !repo_root.is_dir() {
+                return Err(CoreError::InstallFailed(format!(
+                    "仓库目录不可访问，请先连接共享：{}",
+                    repo_root.display()
+                )));
+            }
+            let path = crate::packager::pack_installed_app(&crate::packager::InstalledAppPackOptions {
+                manifest: portable,
+                version,
+                input_dir: source_dir,
+                out_dir: app_dir,
+            })?;
+            crate::packager::build_catalog(&repo_root, &repo_name, None).map_err(|error| {
+                CoreError::InstallFailed(format!(
+                    "应用清单已保存到 {}，更新仓库索引失败，可在打包页重建索引：{error}",
+                    path.display()
+                ))
+            })?;
+            Ok::<PathBuf, CoreError>(path)
+        })
+        .await
+        .map_err(|e| CoreError::InstallFailed(format!("仓库打包任务异常：{e}")))??;
+        self.refresh_catalog().await?;
+        Ok(manifest_path)
+    }
+
     /// Installs or upgrades an application from its owning connected source.
     pub async fn install_app(self: &Arc<Self>, req: InstallRequest) -> Result<(), CoreError> {
+        let _app_guard = self.try_lock_app(&req.app_id)?;
         let (summary_manifest_path, owning_source_id, manifest) =
             self.resolve_install_meta(&req.app_id).await?;
         let transport = self.resolve_transport_for(owning_source_id.as_deref()).await?;
@@ -697,7 +942,13 @@ impl Engine {
 
         let target_dir = match req.custom_target_dir {
             Some(dir) => PathBuf::from(sanitize_user_path(&dir.to_string_lossy())),
-            None => self.default_install_dir_for(&req.app_id).await?,
+            None => {
+                let installed = self.state.read().await.installed.get(&req.app_id).cloned();
+                match installed {
+                    Some(entry) => self.layout.resolve_stored_path(&entry.install_dir),
+                    None => self.default_install_dir_for(&req.app_id).await?,
+                }
+            }
         };
 
         if !matches!(manifest, AppManifest::Installer(_)) {
@@ -1262,6 +1513,7 @@ impl Engine {
     }
 
     pub async fn uninstall_app(&self, app_id: &str) -> Result<(), CoreError> {
+        let _app_guard = self.try_lock_app(app_id)?;
         let mut state = self.state.write().await;
         uninstall_app(app_id, &mut state, &self.layout)?;
         save_state(&self.layout, &state)?;
@@ -1270,11 +1522,24 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn relocate_app(&self, app_id: &str, new_dir: &Path) -> Result<(), CoreError> {
+    pub async fn relocate_app(self: &Arc<Self>, app_id: &str, new_dir: &Path) -> Result<(), CoreError> {
+        let app_guard = self.try_lock_app(app_id)?;
         let clean = PathBuf::from(sanitize_user_path(&new_dir.to_string_lossy()));
-        let mut state = self.state.write().await;
-        relocate_installed_app(app_id, &clean, &mut state, &self.layout)?;
-        drop(state);
+        let engine = Arc::clone(self);
+        let app_id = app_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _app_guard = app_guard;
+            let initial_state = engine.state.blocking_read().clone();
+            let mut prepared = PreparedRelocation::prepare(&app_id, &clean, &initial_state, &engine.layout)?;
+            {
+                let mut state = engine.state.blocking_write();
+                prepared.commit(&mut state, &engine.layout)?;
+            }
+            prepared.retire_source();
+            Ok::<(), CoreError>(())
+        })
+        .await
+        .map_err(|error| CoreError::InstallFailed(format!("目录迁移任务异常：{error}")))??;
         self.publish_snapshot().await;
         self.refresh_file_icons().await;
         Ok(())
@@ -1627,15 +1892,55 @@ type CachedCatalogLoad = (
     BTreeMap<PathBuf, Arc<Vec<u8>>>,
 );
 
-fn load_cached_catalog(layout: &PathLayout) -> CachedCatalogLoad {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedCatalog {
+    catalog: Option<Catalog>,
+    apps: Vec<CatalogAppEntry>,
+}
+
+fn load_cached_catalog(layout: &PathLayout, config: &DrydockConfig, state: &LocalState) -> CachedCatalogLoad {
     let cache_dir = layout.manifests_cache_dir();
     let icons_dir = cache_dir.join("icons");
-    let catalog = std::fs::read(cache_dir.join("catalog.json"))
-        .ok()
-        .and_then(|bytes| Catalog::from_json_bytes(&bytes).ok());
-
     let mut manifests = BTreeMap::new();
-    let mut entries = Vec::new();
+    let mut cached: Option<CachedCatalog> = std::fs::read(cache_dir.join("catalog-cache.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    if cached.is_none() {
+        let catalog = std::fs::read(cache_dir.join("catalog.json"))
+            .ok()
+            .and_then(|bytes| Catalog::from_json_bytes(&bytes).ok());
+        if let Some(catalog) = catalog {
+            let source_id = config
+                .sources
+                .iter()
+                .find(|source| source.enabled && source.name == catalog.repo_name)
+                .map(|source| source.id.clone());
+            let apps = source_id.map_or_else(Vec::new, |source_id| {
+                catalog
+                    .apps
+                    .iter()
+                    .map(|summary| CatalogAppEntry {
+                        summary: summary.clone(),
+                        source_id: source_id.clone(),
+                        source_name: catalog.repo_name.clone(),
+                    })
+                    .collect()
+            });
+            cached = Some(CachedCatalog {
+                catalog: Some(catalog),
+                apps,
+            });
+        }
+    }
+    let catalog = cached.as_ref().and_then(|cache| cache.catalog.clone());
+    let mut entries = cached.map_or_else(Vec::new, |cache| cache.apps);
+    let enabled_ids: BTreeSet<String> = config
+        .sources
+        .iter()
+        .filter(|source| source.enabled)
+        .map(|source| source.id.clone())
+        .collect();
+    entries.retain(|entry| enabled_ids.contains(&entry.source_id));
     let mut icon_paths = BTreeMap::new();
     let mut icons = BTreeMap::new();
 
@@ -1656,12 +1961,20 @@ fn load_cached_catalog(layout: &PathLayout) -> CachedCatalogLoad {
                     icons.insert(cached_icon, Arc::new(bytes));
                 }
             }
-            entries.push(CatalogAppEntry {
-                summary: app.clone(),
-                source_id: "cached".to_owned(),
-                source_name: format!("{} (离线缓存)", cat.repo_name),
-            });
         }
     }
-    (catalog, entries, manifests, icon_paths, icons)
+    let installed_ids: BTreeSet<&str> = state.installed.keys().map(String::as_str).collect();
+    for id in installed_ids {
+        if let Ok(bytes) = std::fs::read(cache_dir.join(format!("{id}.json")))
+            && let Ok(manifest) = AppManifest::from_json_bytes(&bytes)
+        {
+            manifests.insert(id.to_owned(), manifest);
+        }
+    }
+    let allowed_ids: BTreeSet<String> = entries.iter().map(|entry| entry.summary.id.clone()).collect();
+    let filtered_catalog = catalog.map(|mut cat| {
+        cat.apps.retain(|summary| allowed_ids.contains(&summary.id));
+        cat
+    });
+    (filtered_catalog, entries, manifests, icon_paths, icons)
 }

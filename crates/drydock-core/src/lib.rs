@@ -193,6 +193,271 @@ mod tests {
         assert_eq!(fs::read(new_loc.join("ShaderChecker.exe")).unwrap(), v2_bytes);
         assert_eq!(fs::read(new_loc.join("user-config.ini")).unwrap(), b"theme=dark");
         assert!(!installed_dir.exists());
+
+        engine
+            .install_app(InstallRequest {
+                app_id: "shader-checker".to_owned(),
+                custom_target_dir: None,
+                unity_modules: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(!installed_dir.exists());
+        assert_eq!(fs::read(new_loc.join("ShaderChecker.exe")).unwrap(), v2_bytes);
+        assert_eq!(
+            engine
+                .layout()
+                .resolve_stored_path(&engine.snapshot().state.installed["shader-checker"].install_dir),
+            new_loc
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_repository_is_added_to_legacy_config_and_keeps_disabled_state() {
+        let root = TempDir::new().unwrap();
+        let layout = PathLayout::portable(root.path().to_owned());
+        layout.ensure_dirs().unwrap();
+        let mut config = drydock_manifest::DrydockConfig::default();
+        config.sources.clear();
+        state_store::save_config(&layout, &config).unwrap();
+
+        let engine = Engine::open(layout.clone()).unwrap();
+        let builtin = &engine.snapshot().config.sources[0];
+        assert_eq!(builtin.id, drydock_manifest::BUILTIN_REPOSITORY_ID);
+        assert_eq!(builtin.url, drydock_manifest::BUILTIN_REPOSITORY_URL);
+        assert!(builtin.enabled);
+        engine
+            .remove_source(drydock_manifest::BUILTIN_REPOSITORY_ID)
+            .await
+            .unwrap();
+        drop(engine);
+
+        let reopened = Engine::open(layout).unwrap();
+        let snapshot = reopened.snapshot();
+        assert_eq!(snapshot.config.sources.len(), 1);
+        assert!(!snapshot.config.sources[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn repository_migration_uses_installed_version_entrypoint_and_configured_source() {
+        let root = TempDir::new().unwrap();
+        let input_repo = TempDir::new().unwrap();
+        let target_repo = TempDir::new().unwrap();
+        let app_id = "migration-test";
+        let input_app_dir = input_repo.path().join("apps").join(app_id);
+        fs::create_dir_all(&input_app_dir).unwrap();
+        let catalog_exe = b"new catalog application";
+        fs::write(input_app_dir.join("New.exe"), catalog_exe).unwrap();
+        let manifest = AppManifest::Portable(PortableManifest {
+            schema_version: 1,
+            id: app_id.to_owned(),
+            name: "Migration Test".to_owned(),
+            default_subdir: "Tools/migration-test".to_owned(),
+            allow_custom_dir: true,
+            entrypoint: "New.exe".to_owned(),
+            default_args: vec![],
+            env: Default::default(),
+            keep_paths: vec![],
+            category: None,
+            summary: None,
+            tags: vec![],
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            releases: vec![PortableRelease {
+                version: "2.0.0".to_owned(),
+                published_at: Utc::now(),
+                release_notes: String::new(),
+                artifact: Artifact {
+                    url: "New.exe".to_owned(),
+                    format: ArtifactFormat::RawExe,
+                    size: catalog_exe.len() as u64,
+                    uncompressed_size: None,
+                    sha256: sha256_hex(catalog_exe),
+                },
+                strip_components: 0,
+            }],
+        });
+        fs::write(
+            input_app_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        packager::build_catalog(input_repo.path(), "Input Repository", None).unwrap();
+
+        let layout = PathLayout::portable(root.path().to_owned());
+        layout.ensure_dirs().unwrap();
+        let installed_dir = root.path().join("apps/Tools/migration-test");
+        fs::create_dir_all(&installed_dir).unwrap();
+        let installed_exe = b"installed application v1";
+        fs::write(installed_dir.join("Old.exe"), installed_exe).unwrap();
+        let mut state = drydock_manifest::LocalState::default();
+        state.installed.insert(
+            app_id.to_owned(),
+            drydock_manifest::InstalledEntry {
+                kind: AppKind::Portable,
+                version: "1.0.0".to_owned(),
+                install_dir: layout.to_stored_path(&installed_dir),
+                entrypoint_rel: Some("Old.exe".to_owned()),
+                installed_at: Utc::now(),
+                source_id: Some("local-input".to_owned()),
+                modules: Default::default(),
+            },
+        );
+        state_store::save_state(&layout, &state).unwrap();
+        let config = drydock_manifest::DrydockConfig {
+            sources: vec![
+                SourceConfig {
+                    id: "local-input".to_owned(),
+                    name: "Input Repository".to_owned(),
+                    kind: SourceKind::Local,
+                    url: input_repo.path().display().to_string(),
+                    priority: 1,
+                    enabled: true,
+                },
+                SourceConfig {
+                    id: drydock_manifest::BUILTIN_REPOSITORY_ID.to_owned(),
+                    name: "Target Repository".to_owned(),
+                    kind: SourceKind::Local,
+                    url: target_repo.path().display().to_string(),
+                    priority: 5,
+                    enabled: false,
+                },
+            ],
+            ..Default::default()
+        };
+        state_store::save_config(&layout, &config).unwrap();
+
+        let engine = Engine::open(layout).unwrap();
+        engine.refresh_catalog().await.unwrap();
+        assert_eq!(engine.snapshot().manifests[app_id].latest_version(), "2.0.0");
+        let error = engine.pack_installed_app_to_repository(app_id).await.unwrap_err();
+        assert!(error.to_string().contains("启用"));
+        assert!(!target_repo.path().join("apps").exists());
+
+        engine
+            .set_source_enabled(drydock_manifest::BUILTIN_REPOSITORY_ID, true)
+            .await
+            .unwrap();
+        let manifest_path = engine.pack_installed_app_to_repository(app_id).await.unwrap();
+        assert_eq!(
+            manifest_path,
+            target_repo.path().join("apps").join(app_id).join("manifest.json")
+        );
+        let AppManifest::Portable(published) =
+            AppManifest::from_json_bytes(&fs::read(&manifest_path).unwrap()).unwrap()
+        else {
+            panic!("migration must publish a portable manifest");
+        };
+        assert_eq!(published.entrypoint, "Old.exe");
+        let release = published.latest_release().unwrap();
+        assert_eq!(release.version, "1.0.0");
+        assert_eq!(release.artifact.format, ArtifactFormat::Zip);
+        let archive_path = manifest_path.parent().unwrap().join(&release.artifact.url);
+        assert!(archive_path.is_file());
+        assert_eq!(
+            compute_file_sha256(&archive_path).unwrap(),
+            release.artifact.sha256
+        );
+        let mut archive = zip::ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
+        let mut archived_exe = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("Old.exe").unwrap(), &mut archived_exe).unwrap();
+        assert_eq!(archived_exe, installed_exe);
+        assert_eq!(fs::read(installed_dir.join("Old.exe")).unwrap(), installed_exe);
+        assert_eq!(
+            AppManifest::from_json_bytes(&fs::read(input_app_dir.join("manifest.json")).unwrap())
+                .unwrap()
+                .latest_version(),
+            "2.0.0"
+        );
+        let catalog =
+            Catalog::from_json_bytes(&fs::read(target_repo.path().join("catalog.json")).unwrap()).unwrap();
+        assert_eq!(catalog.apps[0].id, app_id);
+        assert_eq!(catalog.apps[0].latest_version, "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn source_toggle_refreshes_store_and_persists_cache_ownership() {
+        let root = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let app_dir = repo.path().join("apps/source-toggle-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let exe = b"source-owned app";
+        fs::write(app_dir.join("app.exe"), exe).unwrap();
+        let manifest = AppManifest::Portable(PortableManifest {
+            schema_version: 1,
+            id: "source-toggle-app".to_owned(),
+            name: "Source Toggle App".to_owned(),
+            default_subdir: "Tools/source-toggle-app".to_owned(),
+            allow_custom_dir: true,
+            entrypoint: "app.exe".to_owned(),
+            default_args: vec![],
+            env: Default::default(),
+            keep_paths: vec![],
+            category: None,
+            summary: None,
+            tags: vec![],
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            releases: vec![PortableRelease {
+                version: "1.0.0".to_owned(),
+                published_at: Utc::now(),
+                release_notes: String::new(),
+                artifact: Artifact {
+                    url: "app.exe".to_owned(),
+                    format: ArtifactFormat::RawExe,
+                    size: exe.len() as u64,
+                    uncompressed_size: None,
+                    sha256: sha256_hex(exe),
+                },
+                strip_components: 0,
+            }],
+        });
+        fs::write(
+            app_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        packager::build_catalog(repo.path(), "Toggle Test Repo", None).unwrap();
+
+        let layout = PathLayout::portable(root.path().to_owned());
+        layout.ensure_dirs().unwrap();
+        let config = drydock_manifest::DrydockConfig {
+            sources: vec![
+                SourceConfig {
+                    id: drydock_manifest::BUILTIN_REPOSITORY_ID.to_owned(),
+                    name: "Drydock 内部仓库".to_owned(),
+                    kind: SourceKind::Smb,
+                    url: drydock_manifest::BUILTIN_REPOSITORY_URL.to_owned(),
+                    priority: 5,
+                    enabled: false,
+                },
+                SourceConfig {
+                    id: "toggle-local".to_owned(),
+                    name: "Toggle Test Repo".to_owned(),
+                    kind: SourceKind::Local,
+                    url: repo.path().display().to_string(),
+                    priority: 1,
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        state_store::save_config(&layout, &config).unwrap();
+        let engine = Engine::open(layout.clone()).unwrap();
+
+        engine.refresh_catalog().await.unwrap();
+        assert_eq!(engine.snapshot().catalog_apps.len(), 1);
+        assert_eq!(engine.snapshot().catalog_apps[0].source_id, "toggle-local");
+
+        engine.set_source_enabled("toggle-local", false).await.unwrap();
+        assert!(engine.snapshot().catalog_apps.is_empty());
+        drop(engine);
+
+        let reopened = Engine::open(layout.clone()).unwrap();
+        assert!(reopened.snapshot().catalog_apps.is_empty());
+        reopened.set_source_enabled("toggle-local", true).await.unwrap();
+        assert_eq!(reopened.snapshot().catalog_apps.len(), 1);
+        assert_eq!(reopened.snapshot().catalog_apps[0].source_id, "toggle-local");
     }
 
     #[test]

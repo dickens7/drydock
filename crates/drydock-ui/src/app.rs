@@ -68,6 +68,7 @@ enum StoreFilter {
 struct PendingInstallDialog {
     app_id: String,
     app_name: String,
+    is_upgrade: bool,
     target_dir_input: Entity<InputState>,
     default_dir: String,
     selected_modules: BTreeSet<String>,
@@ -331,26 +332,37 @@ impl DrydockApp {
         });
     }
 
+    pub fn open_packager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.packager_view.is_none() {
+            let engine = Arc::clone(&self.engine);
+            let tokio = self.tokio.clone();
+            self.packager_view = Some(cx.new(|cx| PackagerView::new(engine, tokio, window, cx)));
+        }
+        self.packager_enabled = true;
+        self.active_tab = NavTab::Packager;
+        cx.notify();
+    }
+
     fn open_install_dialog(&mut self, entry: &CatalogAppEntry, window: &mut Window, cx: &mut Context<Self>) {
         let summary = &entry.summary;
-        let default_dir = self
-            .snapshot
-            .manifests
-            .get(&summary.id)
-            .and_then(|m| match m {
-                AppManifest::UnityEditor(u) => self
-                    .engine
-                    .layout()
-                    .default_app_dir(&self.snapshot.config, &u.default_subdir)
-                    .ok(),
-                AppManifest::Portable(p) => self
-                    .engine
-                    .layout()
-                    .default_app_dir(&self.snapshot.config, &p.default_subdir)
-                    .ok(),
-                AppManifest::Installer(_) => {
-                    Some(self.engine.layout().default_install_root(&self.snapshot.config))
-                }
+        let installed = self.snapshot.state.installed.get(&summary.id);
+        let default_dir = installed
+            .filter(|installed| installed.kind != AppKind::Installer)
+            .map(|installed| self.engine.layout().resolve_stored_path(&installed.install_dir))
+            .or_else(|| {
+                self.snapshot.manifests.get(&summary.id).and_then(|m| match m {
+                    AppManifest::UnityEditor(u) => self
+                        .engine
+                        .layout()
+                        .default_app_dir(&self.snapshot.config, &u.default_subdir)
+                        .ok(),
+                    AppManifest::Portable(p) => self
+                        .engine
+                        .layout()
+                        .default_app_dir(&self.snapshot.config, &p.default_subdir)
+                        .ok(),
+                    AppManifest::Installer(_) => None,
+                })
             })
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -358,7 +370,9 @@ impl DrydockApp {
         let mut selected_modules = BTreeSet::new();
         if let Some(AppManifest::UnityEditor(u)) = self.snapshot.manifests.get(&summary.id) {
             for m in &u.modules {
-                if m.default_selected {
+                if installed.map_or(m.default_selected, |installed| {
+                    installed.modules.contains_key(&m.id)
+                }) {
                     selected_modules.insert(m.id.clone());
                 }
             }
@@ -374,6 +388,7 @@ impl DrydockApp {
         self.install_dialog = Some(PendingInstallDialog {
             app_id: summary.id.clone(),
             app_name: summary.name.clone(),
+            is_upgrade: installed.is_some(),
             target_dir_input,
             default_dir,
             selected_modules,
@@ -409,8 +424,20 @@ impl DrydockApp {
         let Some(dlg) = self.install_dialog.take() else {
             return;
         };
-        let dir_text = sanitize_user_path(&dlg.target_dir_input.read(cx).value());
-        let custom_dir = if dir_text.is_empty() {
+        let allow_custom_dir = match self.snapshot.manifests.get(&dlg.app_id) {
+            Some(AppManifest::UnityEditor(manifest)) => manifest.allow_custom_dir,
+            Some(AppManifest::Portable(manifest)) => manifest.allow_custom_dir,
+            _ => false,
+        };
+        let mut dir_text = sanitize_user_path(&dlg.target_dir_input.read(cx).value());
+        if !allow_custom_dir || dir_text.is_empty() {
+            dir_text = dlg.default_dir;
+        }
+        let custom_dir = if dir_text.is_empty()
+            || matches!(
+                self.snapshot.manifests.get(&dlg.app_id),
+                Some(AppManifest::Installer(_))
+            ) {
             None
         } else {
             Some(PathBuf::from(dir_text))
@@ -419,7 +446,8 @@ impl DrydockApp {
         let app_id = dlg.app_id;
 
         self.active_tab = NavTab::Tasks;
-        self.status_toast = Some(format!("已加入安装队列: {}", dlg.app_name));
+        let operation = if dlg.is_upgrade { "升级" } else { "安装" };
+        self.status_toast = Some(format!("已加入{operation}队列：{}", dlg.app_name));
         cx.notify();
 
         let eng = Arc::clone(&self.engine);
@@ -430,24 +458,32 @@ impl DrydockApp {
                 unity_modules: modules,
             };
             if let Err(e) = eng.install_app(req).await {
-                eng.set_notice(Some(format!("安装失败: {e}"))).await;
+                eng.set_notice(Some(format!("{operation}失败：{e}"))).await;
             }
         });
     }
 
     fn confirm_relocate(&mut self, cx: &mut Context<Self>) {
-        let Some(dlg) = self.relocate_dialog.take() else {
+        let Some(dlg) = &self.relocate_dialog else {
             return;
         };
         let dir_text = sanitize_user_path(&dlg.target_dir_input.read(cx).value());
-        if dir_text.is_empty() || dir_text == dlg.current_dir {
-            self.status_toast = Some("目标目录未变化，已取消迁移。".into());
+        if dir_text.is_empty() {
+            self.status_toast = Some("请先选择目标父目录或填写新的目标路径。".into());
             cx.notify();
             return;
         }
+        if dir_text == dlg.current_dir {
+            self.status_toast = Some("请选择与当前安装位置不同的目标目录。".into());
+            cx.notify();
+            return;
+        }
+        let Some(dlg) = self.relocate_dialog.take() else {
+            return;
+        };
         let app_id = dlg.app_id;
         let app_name = dlg.app_name;
-        self.status_toast = Some(format!("正在安全迁移 {app_name}（先复制校验再切换）..."));
+        self.status_toast = Some(format!("正在迁移 {app_name}，先复制目录再切换安装位置…"));
         cx.notify();
 
         let eng = Arc::clone(&self.engine);
@@ -1313,7 +1349,7 @@ impl DrydockApp {
             );
         } else {
             for entry in &installed_entries {
-                list = list.child(self.render_app_card(entry, cx));
+                list = list.child(self.render_app_card(entry, true, cx));
             }
         }
 
@@ -1357,7 +1393,7 @@ impl DrydockApp {
     }
 
     fn render_store_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let all_entries = self.collect_catalog_entries();
+        let all_entries = self.snapshot.catalog_apps.clone();
 
         let mut source_chips: Vec<(String, String)> = Vec::new();
         let mut seen_src = HashSet::new();
@@ -1549,7 +1585,7 @@ impl DrydockApp {
             );
         } else {
             for entry in &filtered {
-                list = list.child(self.render_app_card(entry, cx));
+                list = list.child(self.render_app_card(entry, false, cx));
             }
         }
 
@@ -1609,7 +1645,12 @@ impl DrydockApp {
             .child(list)
     }
 
-    fn render_app_card(&self, entry: &CatalogAppEntry, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_app_card(
+        &self,
+        entry: &CatalogAppEntry,
+        allow_repository_migration: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let app = &entry.summary;
         let installed = self.snapshot.state.installed.get(&app.id);
         let manifest_format = self.snapshot.manifests.get(&app.id).and_then(|m| match m {
@@ -1647,7 +1688,7 @@ impl DrydockApp {
             .iter()
             .any(|k| k == &pin_key);
 
-        let mut primary_actions = h_flex().flex_shrink_0().gap_2().items_center();
+        let mut primary_actions = h_flex().flex_shrink_0().flex_wrap().gap_2().items_center();
         if install_dir.is_some() {
             let launch_id = app.id.clone();
             primary_actions = primary_actions.child(
@@ -1683,6 +1724,7 @@ impl DrydockApp {
                     } else {
                         IconName::Ellipsis
                     })
+                    .label("更多")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.expanded_app_menu.as_deref() == Some(toggle_id.as_str()) {
                             this.expanded_app_menu = None;
@@ -1712,11 +1754,19 @@ impl DrydockApp {
             let reloc_dir = dir.display().to_string();
             let uninstall_id = app.id.clone();
             let pin_k = pin_key;
+            let package_id = app.id.clone();
+            let package_name = app.name.clone();
+            let can_relocate = match self.snapshot.manifests.get(&app.id) {
+                Some(AppManifest::Portable(manifest)) => manifest.allow_custom_dir,
+                Some(AppManifest::UnityEditor(manifest)) => manifest.allow_custom_dir,
+                _ => app.kind != AppKind::Installer,
+            };
             h_flex()
                 .w_full()
                 .px_4()
                 .py_2()
                 .gap_2()
+                .flex_wrap()
                 .justify_end()
                 .items_center()
                 .border_t_1()
@@ -1755,21 +1805,61 @@ impl DrydockApp {
                             open_folder_in_file_manager(&dir);
                         })),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("reloc-{}", app.id)))
-                        .outline()
-                        .xsmall()
-                        .icon(IconName::Replace)
-                        .label("迁移目录")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_relocate_dialog(
-                                reloc_id.clone(),
-                                reloc_name.clone(),
-                                reloc_dir.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
+                .when(can_relocate, |bar| {
+                    bar.child(
+                        Button::new(SharedString::from(format!("reloc-{}", app.id)))
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::Replace)
+                            .label("迁移目录")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_relocate_dialog(
+                                    reloc_id.clone(),
+                                    reloc_name.clone(),
+                                    reloc_dir.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .when(
+                    allow_repository_migration && app.kind == AppKind::Portable,
+                    |bar| {
+                        bar.child(
+                            Button::new(SharedString::from(format!("repo-migrate-{}", app.id)))
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::Package)
+                                .label("打包到内部仓库")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let engine = Arc::clone(&this.engine);
+                                    let tokio = this.tokio.clone();
+                                    let package_id = package_id.clone();
+                                    this.expanded_app_menu = None;
+                                    this.status_toast =
+                                        Some(format!("正在将「{package_name}」打包到内部仓库…"));
+                                    cx.notify();
+                                    tokio.spawn(async move {
+                                        match engine.pack_installed_app_to_repository(&package_id).await {
+                                            Ok(path) => {
+                                                engine
+                                                    .set_notice(Some(format!(
+                                                        "已打包到内部仓库：{}",
+                                                        path.display()
+                                                    )))
+                                                    .await
+                                            }
+                                            Err(error) => {
+                                                engine
+                                                    .set_notice(Some(format!("打包到仓库失败：{error}")))
+                                                    .await
+                                            }
+                                        }
+                                    });
+                                })),
+                        )
+                    },
                 )
                 .child(
                     Button::new(SharedString::from(format!("uninstall-{}", app.id)))
@@ -1807,9 +1897,11 @@ impl DrydockApp {
                     .justify_between()
                     .items_center()
                     .gap_4()
+                    .flex_wrap()
                     .child(
                         h_flex()
                             .flex_1()
+                            .min_w(px(220.0))
                             .gap_3()
                             .items_center()
                             .overflow_hidden()
@@ -1893,6 +1985,14 @@ impl DrydockApp {
     }
 
     fn render_install_panel(&self, dlg: &PendingInstallDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let manifest = self.snapshot.manifests.get(&dlg.app_id);
+        let is_installer = matches!(manifest, Some(AppManifest::Installer(_)));
+        let allow_custom_dir = match manifest {
+            Some(AppManifest::UnityEditor(manifest)) => manifest.allow_custom_dir,
+            Some(AppManifest::Portable(manifest)) => manifest.allow_custom_dir,
+            _ => false,
+        };
+        let operation = if dlg.is_upgrade { "升级" } else { "安装" };
         let unity_manifest = match self.snapshot.manifests.get(&dlg.app_id) {
             Some(AppManifest::UnityEditor(u)) => Some(u),
             _ => None,
@@ -1969,7 +2069,7 @@ impl DrydockApp {
                         div()
                             .text_base()
                             .font_bold()
-                            .child(format!("安装配置：{}", dlg.app_name)),
+                            .child(format!("{operation}配置 · {}", dlg.app_name)),
                     )
                     .child(
                         Tag::info()
@@ -1979,51 +2079,96 @@ impl DrydockApp {
                     ),
             )
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("独立目标安装目录（自动防嵌套保护）"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&dlg.target_dir_input)))
-                            .child(
-                                Button::new("browse-install-dir")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::FolderOpen)
-                                    .label("浏览...")
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        Self::browse_folder_into(
-                                            dir_input_browse.clone(),
-                                            "选择应用安装目录",
-                                            Some(app_id_sub.clone()),
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("reset-install-dir")
-                                    .ghost()
-                                    .small()
-                                    .label("恢复默认")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(active) = &this.install_dialog {
-                                            active.target_dir_input.update(cx, |input, cx| {
-                                                input.set_value(default_dir_reset.clone(), window, cx);
-                                            });
-                                        }
-                                    })),
-                            ),
-                    ),
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if is_installer {
+                        "此应用由系统安装器管理，安装位置由安装器决定。"
+                    } else if dlg.is_upgrade && unity_manifest.is_some() {
+                        "升级默认使用当前安装目录，已安装的 Unity 模块已为你选中。"
+                    } else if dlg.is_upgrade {
+                        "升级默认使用当前安装目录。需要更换安装位置时，可在应用的更多菜单中迁移目录。"
+                    } else if allow_custom_dir {
+                        "应用将安装到独立目录。选择上级目录时会自动避开 Drydock 数据目录。"
+                    } else {
+                        "此应用使用仓库指定的安装目录。"
+                    }),
             )
+            .when(!is_installer, |panel| {
+                panel.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if dlg.is_upgrade {
+                                    "当前安装目录"
+                                } else {
+                                    "独立目标安装目录"
+                                }),
+                        )
+                        .when(!allow_custom_dir, |section| {
+                            section.child(div().text_sm().child(dlg.default_dir.clone()))
+                        })
+                        .when(allow_custom_dir, |section| {
+                            section.child(
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(200.0))
+                                            .child(Input::new(&dlg.target_dir_input).cleanable(true)),
+                                    )
+                                    .child(
+                                        Button::new("browse-install-dir")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::FolderOpen)
+                                            .label("选择目录")
+                                            .on_click(cx.listener(move |_, _, window, cx| {
+                                                Self::browse_folder_into(
+                                                    dir_input_browse.clone(),
+                                                    "选择应用安装目录",
+                                                    Some(app_id_sub.clone()),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("reset-install-dir")
+                                            .ghost()
+                                            .small()
+                                            .label(if dlg.is_upgrade {
+                                                "恢复当前目录"
+                                            } else {
+                                                "恢复默认"
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(active) = &this.install_dialog {
+                                                    active.target_dir_input.update(cx, |input, cx| {
+                                                        input.set_value(
+                                                            default_dir_reset.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .child(modules_section)
             .child(
                 h_flex()
@@ -2043,8 +2188,16 @@ impl DrydockApp {
                         Button::new("confirm-install-dlg")
                             .primary()
                             .small()
-                            .icon(IconName::ArrowDown)
-                            .label("开始安装")
+                            .icon(if dlg.is_upgrade {
+                                IconName::ArrowUp
+                            } else {
+                                IconName::ArrowDown
+                            })
+                            .label(if dlg.is_upgrade {
+                                "开始升级"
+                            } else {
+                                "开始安装"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_install(cx))),
                     ),
             )
@@ -2052,7 +2205,11 @@ impl DrydockApp {
 
     fn render_relocate_panel(&self, dlg: &PendingRelocateDialog, cx: &mut Context<Self>) -> impl IntoElement {
         let dir_input_browse = dlg.target_dir_input.clone();
-        let app_id_sub = dlg.app_id.clone();
+        let current_path = PathBuf::from(&dlg.current_dir);
+        let app_subdir = current_path
+            .file_name()
+            .map(|name| name.to_owned())
+            .unwrap_or_else(|| dlg.app_id.clone().into());
         v_flex()
             .w_full()
             .p_4()
@@ -2071,30 +2228,61 @@ impl DrydockApp {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "当前目录：{}（Copy-First 策略：先完整复制到新目录并更新状态，确认无误后再清理旧目录）",
-                        dlg.current_dir
-                    )),
+                    .child(format!("当前目录 · {}", dlg.current_dir)),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(cx.theme().background)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("开始迁移前请先完全退出此应用及其后台进程。迁移会复制完整目录、确认文件未在复制期间变化后切换安装位置，再尝试清理旧目录。目标文件夹需要尚未存在。"),
             )
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&dlg.target_dir_input)))
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .child(Input::new(&dlg.target_dir_input).cleanable(true)),
+                    )
                     .child(
                         Button::new("browse-reloc-dir")
                             .outline()
                             .small()
                             .icon(IconName::FolderOpen)
-                            .label("浏览...")
+                            .label("选择父目录")
                             .on_click(cx.listener(move |_, _, window, cx| {
-                                Self::browse_folder_into(
-                                    dir_input_browse.clone(),
-                                    "选择新的安装目录",
-                                    Some(app_id_sub.clone()),
-                                    false,
-                                    window,
-                                    cx,
-                                );
+                                let target = dir_input_browse.clone();
+                                let app_subdir = app_subdir.clone();
+                                let current = PathBuf::from(sanitize_user_path(
+                                    &target.read(cx).value(),
+                                ));
+                                let initial = current.parent().map(std::path::Path::to_path_buf);
+                                let rx = pick_folder_async("选择迁移目标的父目录", initial);
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let Ok(Some(parent)) = rx.await else {
+                                        return;
+                                    };
+                                    let _ = this.update_in(cx, |app, window, cx| {
+                                        let parent =
+                                            if app.engine.layout().is_protected_dir(&parent).is_some() {
+                                                parent.join("apps")
+                                            } else {
+                                                parent
+                                            };
+                                        let destination = parent.join(app_subdir);
+                                        target.update(cx, |input, cx| {
+                                            input.set_value(destination.display().to_string(), window, cx);
+                                        });
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             })),
                     ),
             )
@@ -2837,8 +3025,12 @@ impl DrydockApp {
             for src in &self.snapshot.sources {
                 let sid = src.config.id.clone();
                 let sid_rm = sid.clone();
-                let needs_login = matches!(src.health, SourceHealth::AuthRequired { .. });
-                let has_conflict = matches!(src.health, SourceHealth::CredentialConflict { .. });
+                let sid_toggle = sid.clone();
+                let is_builtin = sid == drydock_manifest::BUILTIN_REPOSITORY_ID;
+                let needs_login =
+                    src.config.enabled && matches!(src.health, SourceHealth::AuthRequired { .. });
+                let has_conflict =
+                    src.config.enabled && matches!(src.health, SourceHealth::CredentialConflict { .. });
                 let health_tag = match &src.health {
                     SourceHealth::Connected => Tag::success().xsmall().child("已连接"),
                     SourceHealth::AuthRequired { .. } => Tag::warning().xsmall().child("待登录"),
@@ -2861,6 +3053,7 @@ impl DrydockApp {
                         .justify_between()
                         .items_center()
                         .gap_3()
+                        .flex_wrap()
                         .child(
                             v_flex()
                                 .flex_1()
@@ -2892,6 +3085,33 @@ impl DrydockApp {
                             h_flex()
                                 .flex_shrink_0()
                                 .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .when(is_builtin, |row| {
+                                    row.child(Tag::info().xsmall().outline().child("内置"))
+                                })
+                                .child(
+                                    Switch::new(SharedString::from(format!("enable-src-{sid_toggle}")))
+                                        .accessibility_label(format!("启用分发源 {}", src.config.name))
+                                        .checked(src.config.enabled)
+                                        .on_change(cx.listener(move |this, enabled, _, cx| {
+                                            let engine = Arc::clone(&this.engine);
+                                            let source_id = sid_toggle.clone();
+                                            let enabled = *enabled;
+                                            this.tokio.spawn(async move {
+                                                if let Err(error) =
+                                                    engine.set_source_enabled(&source_id, enabled).await
+                                                {
+                                                    engine
+                                                        .set_notice(Some(format!(
+                                                            "更新分发源状态失败：{error}"
+                                                        )))
+                                                        .await;
+                                                }
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
                                 .when(needs_login, |el| {
                                     let sid_l = sid.clone();
                                     el.child(
@@ -2916,21 +3136,23 @@ impl DrydockApp {
                                             })),
                                     )
                                 })
-                                .child(
-                                    Button::new(SharedString::from(format!("rm-src-{sid_rm}")))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
-                                            let id = sid_rm.clone();
-                                            this.tokio.spawn(async move {
-                                                let _ = eng.remove_source(&id).await;
-                                                let _ = eng.refresh_catalog().await;
-                                            });
-                                            cx.notify();
-                                        })),
-                                ),
+                                .when(!is_builtin, |row| {
+                                    row.child(
+                                        Button::new(SharedString::from(format!("rm-src-{sid_rm}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Delete)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let eng = Arc::clone(&this.engine);
+                                                let id = sid_rm.clone();
+                                                this.tokio.spawn(async move {
+                                                    let _ = eng.remove_source(&id).await;
+                                                    let _ = eng.refresh_catalog().await;
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
                         ),
                 );
             }
