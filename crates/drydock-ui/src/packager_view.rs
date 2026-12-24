@@ -17,7 +17,10 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px};
+use gpui_kit::{
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
 use tokio::runtime::Handle as TokioHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +57,16 @@ impl BrowseSpec {
             exts,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PackWorkflowItem {
+    id: &'static str,
+    number: &'static str,
+    icon: IconName,
+    title: &'static str,
+    detail: &'static str,
+    tab: PackTab,
 }
 
 /// Graphical repository packager view unlocked when launching `drydock --pack`.
@@ -559,189 +572,381 @@ impl PackagerView {
         )
     }
 
-    fn render_portable_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+    fn workflow_item(&self, item: PackWorkflowItem, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.tab == item.tab;
+        let text_color = if active {
+            cx.theme().primary_foreground
+        } else {
+            cx.theme().foreground
+        };
+        h_flex()
+            .id(item.id)
             .w_full()
-            .gap_4()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
+            .gap_3()
+            .px_3()
+            .py_3()
+            .rounded_lg()
+            .items_start()
+            .cursor_pointer()
+            .when(active, |el| el.bg(cx.theme().primary).text_color(text_color))
+            .when(!active, |el| {
+                el.bg(cx.theme().background)
                     .border_1()
                     .border_color(cx.theme().border)
-                    .child(Icon::new(IconName::SquareTerminal).text_color(cx.theme().primary))
+                    .hover(|s| s.bg(cx.theme().accent))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.tab = item.tab;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(34.0))
+                    .h(px(34.0))
+                    .rounded_lg()
+                    .items_center()
+                    .justify_center()
+                    .bg(if active {
+                        cx.theme().background
+                    } else {
+                        cx.theme().secondary
+                    })
+                    .child(Icon::new(item.icon).small().text_color(if active {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground
+                    })),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .gap(px(2.0))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(if active {
+                                        cx.theme().primary_foreground
+                                    } else {
+                                        cx.theme().primary
+                                    })
+                                    .child(item.number),
+                            )
+                            .child(div().text_sm().font_semibold().child(item.title)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if active {
+                                cx.theme().primary_foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(item.detail),
+                    ),
+            )
+    }
+
+    fn workflow_section(
+        title: &'static str,
+        description: &'static str,
+        icon: IconName,
+        content: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_3()
+            .p_4()
+            .rounded_xl()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded_lg()
+                            .bg(cx.theme().secondary)
+                            .child(Icon::new(icon).small().text_color(cx.theme().primary)),
+                    )
                     .child(
                         v_flex()
+                            .flex_1()
                             .gap(px(2.0))
-                            .child(div().text_sm().font_semibold().child("发布本机应用"))
+                            .child(div().text_sm().font_semibold().child(title))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("选择已有应用目录或分发包，设置启动文件后发布到仓库。路径支持直接粘贴。"),
+                                    .child(description),
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("pk-source-file")
-                            .small()
-                            .map(|button| if self.p_directory { button.outline() } else { button.primary() })
-                            .icon(IconName::File)
-                            .label("文件 / 压缩包")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.p_directory {
-                                    return;
-                                }
-                                this.p_directory = false;
-                                this.p_input.update(cx, |input, cx| input.set_value("", window, cx));
-                                this.p_entrypoint.update(cx, |input, cx| input.set_value("", window, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("pk-source-directory")
-                            .small()
-                            .map(|button| if self.p_directory { button.primary() } else { button.outline() })
-                            .icon(IconName::FolderOpen)
-                            .label("迁入已有应用目录")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.p_directory {
-                                    return;
-                                }
-                                this.p_directory = true;
-                                this.p_input.update(cx, |input, cx| input.set_value("", window, cx));
-                                this.p_entrypoint.update(cx, |input, cx| input.set_value("", window, cx));
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(self.path_row(
-                if self.p_directory { "已有应用目录" } else { "应用文件（.exe / .zip / .tar.zst）" },
-                "pk-browse-input",
-                &self.p_input,
-                if self.p_directory {
-                    BrowseSpec::folder("选择已安装应用的完整目录")
-                } else {
-                    BrowseSpec::file("选择要打包的应用文件", "应用包", &["exe", "zip", "zst"])
-                },
+            .child(content)
+    }
+
+    fn render_portable_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let repo_dir = sanitize_user_path(&self.p_repo_dir.read(cx).value());
+        let app_id = self.p_id.read(cx).value().trim().to_owned();
+        let publish_path = if repo_dir.is_empty() || app_id.is_empty() {
+            "填写仓库和应用 ID 后显示发布目录".to_owned()
+        } else {
+            PathBuf::from(repo_dir)
+                .join("apps")
+                .join(&app_id)
+                .display()
+                .to_string()
+        };
+        let entrypoint_field = if self.p_directory {
+            self.path_row(
+                "应用启动文件（须位于所选目录内）",
+                "pk-browse-entrypoint",
+                &self.p_entrypoint,
+                BrowseSpec::file("选择应用启动文件", "应用程序", &["exe"]),
                 cx,
-            ))
-            .child(
+            )
+            .into_any_element()
+        } else if !sanitize_user_path(&self.p_input.read(cx).value())
+            .to_ascii_lowercase()
+            .ends_with(".exe")
+        {
+            v_flex()
+                .gap_1()
+                .child(Self::field_label("启动文件在包内的相对路径", cx))
+                .child(Input::new(&self.p_entrypoint).cleanable(true))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("单个 .exe 可留空。压缩包请填写包内路径，例如 MyApp/bin/App.exe。"),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(Self::workflow_section(
+                "01 · 选择应用来源",
+                "把分发包加入仓库，或把本机已安装的绿色应用目录迁入。",
+                IconName::FolderOpen,
                 v_flex()
-                    .gap_1()
-                    .map(|field| if self.p_directory {
-                        field.child(self.path_row("启动文件（应用目录内）", "pk-browse-entrypoint", &self.p_entrypoint,
-                            BrowseSpec::file("选择应用启动文件", "应用程序", &["exe"]), cx))
-                    } else {
-                        field.child(Self::field_label("启动文件相对路径（单文件可留空）", cx))
-                            .child(Input::new(&self.p_entrypoint).cleanable(true))
-                    })
-                    .child(
-                        div().text_xs().text_color(cx.theme().muted_foreground).child(
-                            if self.p_directory {
-                                "会复制整个应用目录生成 ZIP。请先关闭应用，并确认目录内的配置和数据适合分发。依赖注册表或系统服务的应用请使用原安装包。"
-                            } else {
-                                "压缩包需要填写包内启动路径，例如 MyApp/bin/App.exe。"
-                            }
-                        ),
-                    ),
-            )
-            .child(
-                h_flex()
+                    .w_full()
                     .gap_3()
-                    .flex_wrap()
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .gap_1()
-                            .child(Self::field_label("应用 ID（支持自动转拼音）", cx))
-                            .child(Input::new(&self.p_id)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .gap_1()
-                            .child(Self::field_label("应用显示名称", cx))
-                            .child(Input::new(&self.p_name)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(140.0))
-                            .gap_1()
-                            .child(Self::field_label("版本号", cx))
-                            .child(Input::new(&self.p_version)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .flex_wrap()
-                    .child(
-                        v_flex()
-                            .w(px(200.0))
-                            .gap_1()
-                            .child(Self::field_label("分类", cx))
-                            .child(Input::new(&self.p_category)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(Self::field_label("搜索标签（逗号分隔）", cx))
-                            .child(Input::new(&self.p_tags)),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Self::field_label("应用简介", cx))
-                    .child(Input::new(&self.p_summary)),
-            )
-            .child(self.path_row(
-                "目标分发源仓库根目录（自动发布到 <仓库>/apps/<应用 ID>/）",
-                "pk-browse-repo",
-                &self.p_repo_dir,
-                BrowseSpec::folder("选择分发源仓库根目录"),
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .flex_wrap()
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(div().text_sm().font_semibold().child("自动更新仓库索引"))
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .flex_wrap()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("打包完成后立即重新扫描该仓库并生成 catalog.json"),
+                                Button::new("pk-source-file")
+                                    .small()
+                                    .map(|button| {
+                                        if self.p_directory {
+                                            button.outline()
+                                        } else {
+                                            button.primary()
+                                        }
+                                    })
+                                    .icon(IconName::File)
+                                    .label("分发包文件")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.p_directory {
+                                            this.p_directory = false;
+                                            this.p_input
+                                                .update(cx, |input, cx| input.set_value("", window, cx));
+                                            this.p_entrypoint
+                                                .update(cx, |input, cx| input.set_value("", window, cx));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("pk-source-directory")
+                                    .small()
+                                    .map(|button| {
+                                        if self.p_directory {
+                                            button.primary()
+                                        } else {
+                                            button.outline()
+                                        }
+                                    })
+                                    .icon(IconName::FolderOpen)
+                                    .label("已安装应用目录")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !this.p_directory {
+                                            this.p_directory = true;
+                                            this.p_input
+                                                .update(cx, |input, cx| input.set_value("", window, cx));
+                                            this.p_entrypoint
+                                                .update(cx, |input, cx| input.set_value("", window, cx));
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(self.path_row(
+                        if self.p_directory {
+                            "现有应用目录"
+                        } else {
+                            "应用文件（.exe / .zip / .tar.zst）"
+                        },
+                        "pk-browse-input",
+                        &self.p_input,
+                        if self.p_directory {
+                            BrowseSpec::folder("选择已安装应用的完整目录")
+                        } else {
+                            BrowseSpec::file("选择要发布的应用文件", "应用包", &["exe", "zip", "zst"])
+                        },
+                        cx,
+                    ))
+                    .child(entrypoint_field),
+                cx,
+            ))
+            .child(Self::workflow_section(
+                "02 · 检查应用信息",
+                "确认应用库显示名称、版本和搜索信息。应用 ID 用于生成仓库目录。",
+                IconName::LayoutDashboard,
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .gap_1()
+                                    .child(Self::field_label("应用 ID", cx))
+                                    .child(Input::new(&self.p_id)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .gap_1()
+                                    .child(Self::field_label("显示名称", cx))
+                                    .child(Input::new(&self.p_name)),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(140.0))
+                                    .gap_1()
+                                    .child(Self::field_label("版本", cx))
+                                    .child(Input::new(&self.p_version)),
                             ),
                     )
                     .child(
                         h_flex()
+                            .w_full()
                             .gap_3()
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .w(px(200.0))
+                                    .gap_1()
+                                    .child(Self::field_label("分类", cx))
+                                    .child(Input::new(&self.p_category)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .gap_1()
+                                    .child(Self::field_label("搜索标签（逗号分隔）", cx))
+                                    .child(Input::new(&self.p_tags)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(Self::field_label("应用简介", cx))
+                            .child(Input::new(&self.p_summary)),
+                    ),
+                cx,
+            ))
+            .child(Self::workflow_section(
+                "03 · 发布到仓库",
+                "仓库目录将创建为 apps/<应用 ID>。发布完成后可自动刷新应用库。",
+                IconName::HardDrive,
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .child(self.path_row(
+                        "目标仓库根目录",
+                        "pk-browse-repo",
+                        &self.p_repo_dir,
+                        BrowseSpec::folder("选择目标分发源仓库"),
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .flex_wrap()
                             .items_center()
-                            .when(self.p_auto_catalog, |el| {
-                                el.child(div().w(px(200.0)).child(Input::new(&self.p_repo_name)))
-                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(240.0))
+                                    .gap_1()
+                                    .child(Self::field_label("将写入目录", cx))
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .bg(cx.theme().secondary)
+                                            .text_xs()
+                                            .child(publish_path),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(200.0))
+                                    .gap_1()
+                                    .child(Self::field_label("仓库名称", cx))
+                                    .child(Input::new(&self.p_repo_name)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .px_3()
+                            .py_3()
+                            .rounded_lg()
+                            .bg(cx.theme().secondary)
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.0))
+                                    .child(div().text_sm().font_semibold().child("发布后更新应用库"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("重新扫描仓库并生成 catalog.json"),
+                                    ),
+                            )
                             .child(
                                 Switch::new("pk-auto-cat")
                                     .accessibility_label("打包后自动刷新 catalog.json")
@@ -752,17 +957,20 @@ impl PackagerView {
                                     })),
                             ),
                     ),
-            )
+                cx,
+            ))
             .child(
-                h_flex().justify_end().child(
+                h_flex().w_full().justify_end().child(
                     Button::new("pk-run-portable")
                         .primary()
                         .loading(self.busy)
-                        .icon(IconName::Plus)
+                        .icon(IconName::ArrowUp)
                         .label(if self.busy {
-                            "正在打包..."
+                            "正在发布..."
+                        } else if self.p_directory {
+                            "迁入目录并发布"
                         } else {
-                            "一键打包并发布"
+                            "打包并发布应用"
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.submit_portable(cx))),
                 ),
@@ -1074,108 +1282,244 @@ impl Render for PackagerView {
             PackTab::Launcher => self.render_launcher_form(cx).into_any_element(),
         };
 
-        let tab_btn = |id: &'static str, icon: IconName, label: &'static str, tab: PackTab| {
-            let active = self.tab == tab;
-            let mut b = Button::new(id)
-                .small()
-                .icon(icon)
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = tab;
-                    cx.notify();
-                }));
-            if active {
-                b = b.primary();
-            } else {
-                b = b.outline();
-            }
-            b
+        let (title, description, icon, step) = match self.tab {
+            PackTab::Portable => (
+                "发布一个应用",
+                "把应用文件或本机现有目录整理成可安装的仓库应用。",
+                IconName::SquareTerminal,
+                "01",
+            ),
+            PackTab::Unity => (
+                "发布 Unity 编辑器",
+                "扫描安装程序和模块包，生成可分发的编辑器清单。",
+                IconName::Cpu,
+                "02",
+            ),
+            PackTab::Catalog => (
+                "更新仓库索引",
+                "根据 apps 目录中的清单重建应用库索引。",
+                IconName::RefreshCw,
+                "03",
+            ),
+            PackTab::Launcher => (
+                "签发 Drydock 更新",
+                "管理发布密钥并生成带签名的自更新清单。",
+                IconName::Settings2,
+                "04",
+            ),
         };
 
         v_flex()
             .w_full()
             .gap_4()
             .child(
-                v_flex()
-                    .gap(px(2.0))
-                    .child(div().text_xl().font_bold().child("打包与发布工作台"))
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("图形化生成应用 manifest.json、Unity 模块清单、仓库 catalog.json 与 Ed25519 自更新签名。"),
-                    ),
+                            .p_2()
+                            .rounded_lg()
+                            .bg(cx.theme().secondary)
+                            .child(Icon::new(IconName::Frame).text_color(cx.theme().primary)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap(px(2.0))
+                            .child(div().text_xl().font_bold().child("发布工作台"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("仓库应用 · Unity 编辑器 · 索引维护 · 启动器签名"),
+                            ),
+                    )
+                    .when(self.busy, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .items_center()
+                                .child(Icon::new(IconName::Loader).small().text_color(cx.theme().primary))
+                                .child(div().text_xs().font_semibold().child("正在生成")),
+                        )
+                    }),
             )
             .child(
                 h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(tab_btn(
-                        "pk-tab-portable",
-                        IconName::SquareTerminal,
-                        "应用 / 目录迁入",
-                        PackTab::Portable,
-                    ))
-                    .child(tab_btn(
-                        "pk-tab-unity",
-                        IconName::Cpu,
-                        "Unity 编辑器包",
-                        PackTab::Unity,
-                    ))
-                    .child(tab_btn(
-                        "pk-tab-catalog",
-                        IconName::RefreshCw,
-                        "重建仓库索引",
-                        PackTab::Catalog,
-                    ))
-                    .child(tab_btn(
-                        "pk-tab-launcher",
-                        IconName::Settings2,
-                        "密钥与自更新签名",
-                        PackTab::Launcher,
-                    )),
-            )
-            .child(
-                v_flex()
                     .w_full()
-                    .p_5()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(body),
-            )
-            .when_some(self.output_log.clone(), |el, (ok, msg)| {
-                let (icon, border) = if ok {
-                    (IconName::CircleCheck, cx.theme().success)
-                } else {
-                    (IconName::CircleAlert, cx.theme().danger)
-                };
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .p_4()
-                        .gap_3()
-                        .items_start()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(border)
-                        .bg(cx.theme().secondary)
-                        .child(Icon::new(icon).text_color(border))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .child(if self.busy { "正在处理" } else if ok { "执行完成" } else { "操作未成功" }),
+                    .gap_4()
+                    .items_start()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .w(px(224.0))
+                            .min_w(px(210.0))
+                            .flex_shrink_0()
+                            .gap_2()
+                            .p_3()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pb_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("发布任务"),
+                            )
+                            .child(self.workflow_item(
+                                PackWorkflowItem {
+                                    id: "pk-tab-portable",
+                                    number: "01",
+                                    icon: IconName::SquareTerminal,
+                                    title: "应用发布",
+                                    detail: "迁入应用目录或打包文件",
+                                    tab: PackTab::Portable,
+                                },
+                                cx,
+                            ))
+                            .child(self.workflow_item(
+                                PackWorkflowItem {
+                                    id: "pk-tab-unity",
+                                    number: "02",
+                                    icon: IconName::Cpu,
+                                    title: "Unity 编辑器",
+                                    detail: "整理版本与安装模块",
+                                    tab: PackTab::Unity,
+                                },
+                                cx,
+                            ))
+                            .child(self.workflow_item(
+                                PackWorkflowItem {
+                                    id: "pk-tab-catalog",
+                                    number: "03",
+                                    icon: IconName::RefreshCw,
+                                    title: "仓库索引",
+                                    detail: "重建应用目录索引",
+                                    tab: PackTab::Catalog,
+                                },
+                                cx,
+                            ))
+                            .child(self.workflow_item(
+                                PackWorkflowItem {
+                                    id: "pk-tab-launcher",
+                                    number: "04",
+                                    icon: IconName::Settings2,
+                                    title: "更新签名",
+                                    detail: "密钥和启动器发布",
+                                    tab: PackTab::Launcher,
+                                },
+                                cx,
+                            ))
+                            .child(
+                                v_flex()
+                                    .mt_1()
+                                    .p_3()
+                                    .gap_1()
+                                    .rounded_lg()
+                                    .bg(cx.theme().background)
+                                    .child(div().text_xs().font_semibold().child("发布流程"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("选择来源 → 检查信息 → 写入仓库"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(340.0))
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(div().p_2().rounded_lg().bg(cx.theme().primary).child(
+                                        Icon::new(icon).small().text_color(cx.theme().primary_foreground),
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap(px(2.0))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(cx.theme().primary)
+                                                            .child(step),
+                                                    )
+                                                    .child(div().text_lg().font_bold().child(title)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(description),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .p_4()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().secondary)
+                                    .child(body),
+                            )
+                            .when_some(self.output_log.clone(), |el, (ok, msg)| {
+                                let (icon, border) = if self.busy {
+                                    (IconName::Loader, cx.theme().primary)
+                                } else if ok {
+                                    (IconName::CircleCheck, cx.theme().success)
+                                } else {
+                                    (IconName::CircleAlert, cx.theme().danger)
+                                };
+                                el.child(
+                                    h_flex()
+                                        .w_full()
+                                        .p_4()
+                                        .gap_3()
+                                        .items_start()
+                                        .rounded_xl()
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(cx.theme().secondary)
+                                        .child(Icon::new(icon).text_color(border))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .gap_1()
+                                                .child(div().text_xs().font_semibold().child(if self.busy {
+                                                    "正在处理"
+                                                } else if ok {
+                                                    "发布已完成"
+                                                } else {
+                                                    "请检查后重试"
+                                                }))
+                                                .child(div().text_xs().child(msg)),
+                                        ),
                                 )
-                                .child(div().text_xs().child(msg)),
-                        ),
-                )
-            })
+                            }),
+                    ),
+            )
     }
 }
 

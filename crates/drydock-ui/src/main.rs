@@ -172,8 +172,8 @@ fn main() {
         options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
             None,
             Size {
-                width: px(1140.0),
-                height: px(740.0),
+                width: px(1360.0),
+                height: px(840.0),
             },
             cx,
         )));
