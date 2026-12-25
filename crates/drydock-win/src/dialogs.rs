@@ -110,3 +110,25 @@ fn pick_file_on_clean_thread(
         None
     }
 }
+
+/// Native startup error notice even when the release executable has no console.
+#[cfg(windows)]
+pub fn show_error_dialog(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{PCWSTR, w};
+    let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: text is NUL-terminated and lives until the modal call returns.
+    #[allow(unsafe_code)]
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("Drydock - startup error"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+#[cfg(not(windows))]
+pub fn show_error_dialog(message: &str) {
+    eprintln!("{message}");
+}

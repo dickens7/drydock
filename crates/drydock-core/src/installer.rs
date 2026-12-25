@@ -1,3 +1,6 @@
+#[path = "portable_transaction.rs"]
+mod portable_transaction;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -300,57 +303,8 @@ fn install_portable_archive(
     target_dir: &Path,
     layout: &PathLayout,
 ) -> Result<(), CoreError> {
-    let task_id = format!("{}-{}", manifest.id, Utc::now().timestamp_millis());
-    let staging = layout.staging_dir().join(&task_id);
-    let preserve_dir = layout.staging_dir().join(format!("{task_id}-keep"));
-
-    extract_archive(archive_path, format, &staging, strip_components)?;
-
-    let mut kept = Vec::new();
-    for rel in &manifest.keep_paths {
-        let existing = target_dir.join(rel);
-        if existing.exists() {
-            let backup = preserve_dir.join(rel);
-            if let Some(parent) = backup.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            copy_recursively_no_symlinks(&existing, &backup)?;
-            kept.push((rel.clone(), backup));
-        }
-    }
-
-    if target_dir.exists() {
-        for entry in fs::read_dir(target_dir)? {
-            let entry = entry?;
-            let p = entry.path();
-            if p.is_dir() {
-                fs::remove_dir_all(&p)?;
-            } else {
-                fs::remove_file(&p)?;
-            }
-        }
-    } else {
-        fs::create_dir_all(target_dir)?;
-    }
-
-    copy_recursively_no_symlinks(&staging, target_dir)?;
-
-    for (rel, backup) in kept {
-        let dest = target_dir.join(&rel);
-        if dest.is_dir() {
-            let _ = fs::remove_dir_all(&dest);
-        } else if dest.is_file() {
-            let _ = fs::remove_file(&dest);
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        copy_recursively_no_symlinks(&backup, &dest)?;
-    }
-
-    let _ = fs::remove_dir_all(&staging);
-    let _ = fs::remove_dir_all(&preserve_dir);
-    Ok(())
+    let _ = layout; // Retained for the installer call signature; staging is now same-volume.
+    portable_transaction::install_archive(manifest, archive_path, format, strip_components, target_dir)
 }
 
 /// Installs a Unity Editor version and selected modules:
@@ -367,6 +321,13 @@ pub async fn install_unity(
     target_dir: &Path,
 ) -> Result<InstalledEntry, CoreError> {
     let ordered_modules = manifest.resolve_module_order(selected_module_ids)?;
+    if matches!(manifest.base.install, UnityInstallSpec::NsisInstaller { .. })
+        || ordered_modules
+            .iter()
+            .any(|module| matches!(module.install, UnityInstallSpec::NsisInstaller { .. }))
+    {
+        require_install_helper()?;
+    }
 
     let base_file = download_verified_artifact(
         ctx,
@@ -632,6 +593,9 @@ pub async fn install_native(
     manifest: &InstallerManifest,
     manifest_dir: &str,
 ) -> Result<InstalledEntry, CoreError> {
+    if manifest.requires_elevation {
+        require_install_helper()?;
+    }
     let cached =
         download_verified_artifact(ctx, manifest_dir, &manifest.install.artifact, &manifest.name).await?;
 
@@ -722,6 +686,12 @@ pub async fn install_native(
     })
 }
 
+fn require_install_helper() -> Result<(), CoreError> {
+    locate_helper_exe().map(|_| ()).map_err(|error| CoreError::InstallFailed(format!(
+        "安装组件 drydock-helper.exe 缺失或不可用。请使用包含主程序和辅助程序的完整构建；尚未下载安装包或修改已有安装。详情：{error}"
+    )))
+}
+
 /// Launches an installed application or Unity Editor directly without any shell wrapper.
 pub fn launch_installed_app(
     app_id: &str,
@@ -739,11 +709,12 @@ pub fn launch_installed_app(
     let entrypoint_rel = entry
         .entrypoint_rel
         .as_deref()
-        .ok_or_else(|| CoreError::InstallFailed(format!("app `{app_id}` has no launchable entrypoint")))?;
+        .ok_or_else(|| CoreError::InstallFailed(format!("应用 `{app_id}` 由系统安装器管理，没有可直接启动的路径。请在「本机应用」中选择开始菜单入口，或添加实际 EXE；无需反复重装")))?;
+    drydock_manifest::validate_rel_path(entrypoint_rel)?;
     let exe_path = install_dir.join(entrypoint_rel);
     if !exe_path.is_file() {
         return Err(CoreError::InstallFailed(format!(
-            "entrypoint `{}` does not exist on disk",
+            "启动文件不存在：{}。请核对安装目录、启动路径和 ZIP 解压层数；也请检查安全软件隔离记录",
             exe_path.display()
         )));
     }
@@ -752,6 +723,7 @@ pub fn launch_installed_app(
     let mut has_custom_env = false;
     let mut cmd = Command::new(&exe_path);
     cmd.current_dir(&install_dir);
+    cmd.stdin(std::process::Stdio::null());
 
     if let Some(AppManifest::Portable(p)) = manifest {
         all_args.extend(p.default_args.clone());
@@ -765,12 +737,18 @@ pub fn launch_installed_app(
     cmd.args(extra_args);
 
     match cmd.spawn() {
-        Ok(_) => Ok(()),
+        Ok(child) => {
+            tracing::info!(app_id, child_pid = child.id(), executable = %exe_path.display(), "application started");
+            Ok(())
+        }
         Err(err) if cfg!(windows) && !has_custom_env && err.raw_os_error() == Some(740) => {
             drydock_win::open_shell_target(&exe_path, &all_args, Some(&install_dir))?;
             Ok(())
         }
-        Err(err) => Err(CoreError::io_path("启动应用", &exe_path, err)),
+        Err(err) => {
+            tracing::error!(app_id, executable = %exe_path.display(), code = ?err.raw_os_error(), %err, "application launch failed");
+            Err(CoreError::io_path("启动应用", &exe_path, err))
+        }
     }
 }
 

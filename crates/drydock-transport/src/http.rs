@@ -17,6 +17,7 @@ pub struct HttpTransport {
     id: String,
     base_url: String,
     client: reqwest::Client,
+    github_only: bool,
 }
 
 impl HttpTransport {
@@ -29,10 +30,69 @@ impl HttpTransport {
             id,
             base_url: base_url.trim_end_matches('/').to_owned(),
             client,
+            github_only: false,
+        })
+    }
+
+    /// Public GitHub downloads never receive API credentials, and redirects stay
+    /// within GitHub's release delivery hosts over HTTPS.
+    pub fn github(id: String) -> Result<Self, TransportError> {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .user_agent(format!("Drydock/{}", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(3600))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let url = attempt.url();
+                let allowed = matches!(
+                    url.host_str(),
+                    Some(
+                        "github.com"
+                            | "release-assets.githubusercontent.com"
+                            | "objects.githubusercontent.com"
+                            | "github-releases.githubusercontent.com"
+                    )
+                );
+                if attempt.previous().len() >= 5
+                    || url.scheme() != "https"
+                    || url.port().is_some()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || !allowed
+                {
+                    attempt.error("GitHub release redirect is outside the trusted HTTPS delivery hosts")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()?;
+        Ok(Self {
+            id,
+            base_url: "https://github.com".into(),
+            client,
+            github_only: true,
         })
     }
 
     fn resolve_url(&self, rel_or_abs: &str) -> Result<String, TransportError> {
+        if self.github_only {
+            let valid = reqwest::Url::parse(rel_or_abs).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some("github.com")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path().contains("/releases/download/")
+            });
+            if !valid {
+                return Err(TransportError::Unreachable {
+                    source_id: self.id.clone(),
+                    detail: "Only public GitHub HTTPS Release asset URLs are accepted".into(),
+                });
+            }
+        }
         if rel_or_abs.starts_with("http://") || rel_or_abs.starts_with("https://") {
             return Ok(rel_or_abs.to_owned());
         }

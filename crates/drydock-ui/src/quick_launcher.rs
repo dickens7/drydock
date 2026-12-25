@@ -103,15 +103,23 @@ impl QuickLauncherView {
                 if this
                     .update(cx, |view, cx| {
                         let q = view.input.read(cx).value().to_string();
+                        let selected_key = view
+                            .filtered
+                            .get(view.selected_index)
+                            .map(|item| item.key.clone());
                         view.file_icons = Arc::clone(&next_snap.file_icons);
                         view.all_items = next_items;
                         view.filtered = search_quick_launch(&view.all_items, &q, MAX_QUICK_RESULTS)
                             .into_iter()
                             .map(|(item, _)| item)
                             .collect();
-                        if !view.filtered.is_empty() && view.selected_index >= view.filtered.len() {
-                            view.selected_index = view.filtered.len() - 1;
-                        }
+                        view.selected_index = selected_key
+                            .as_ref()
+                            .and_then(|key| view.filtered.iter().position(|item| &item.key == key))
+                            .unwrap_or_else(|| {
+                                view.selected_index.min(view.filtered.len().saturating_sub(1))
+                            });
+                        view.scroll_handle.scroll_to_item(view.selected_index);
                         cx.notify();
                     })
                     .is_err()
@@ -169,6 +177,9 @@ impl QuickLauncherView {
         let Some(item) = self.filtered.get(idx).cloned() else {
             return;
         };
+        if open_folder_only && item.open_dir_path.is_none() {
+            return;
+        }
         self.activated = true;
 
         if open_folder_only {

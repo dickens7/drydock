@@ -119,6 +119,8 @@ pub struct TaskInfo {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub error: Option<String>,
+    /// Retain the resolved path and module choices for a review-before-retry flow.
+    pub install_request: Option<InstallRequest>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +145,7 @@ impl TaskPhase {
 
 #[derive(Debug, Clone)]
 pub struct EngineSnapshot {
+    pub github: crate::github::GithubSnapshot,
     pub config: DrydockConfig,
     pub state: LocalState,
     pub sources: Vec<SourceStatus>,
@@ -163,6 +166,19 @@ pub struct EngineSnapshot {
 }
 
 impl EngineSnapshot {
+    pub fn app_has_update(&self, app_id: &str) -> bool {
+        let Some(installed) = self.state.installed.get(app_id) else {
+            return false;
+        };
+        if let Some(sub) = self.github.find(app_id) {
+            return sub.has_update(&installed.version);
+        }
+        self.catalog_apps
+            .iter()
+            .find(|entry| entry.summary.id == app_id)
+            .is_some_and(|entry| crate::is_newer_version(&installed.version, &entry.summary.latest_version))
+    }
+
     /// Zero-I/O resolution of a project's effective Unity version (`preferred_editor_version` override
     /// or cached `ProjectSettings/ProjectVersion.txt` detection).
     pub fn effective_unity_project_version(&self, proj: &UnityProjectConfig) -> Option<String> {
@@ -205,6 +221,7 @@ pub struct InstallRequest {
 /// High-level asynchronous engine coordinating multi-source catalogs, installers,
 /// Unity multi-version projects, local/Start Menu apps, launch history, and race-free task snapshots.
 pub struct Engine {
+    github_service: crate::github::GithubService,
     layout: PathLayout,
     config: RwLock<DrydockConfig>,
     state: RwLock<LocalState>,
@@ -250,7 +267,10 @@ impl Engine {
         let (cached_catalog, cached_apps, cached_manifests, cached_icon_paths, cached_icons) =
             load_cached_catalog(&layout, &config, &state);
 
-        let initial_snapshot = EngineSnapshot {
+        let github_service = crate::github::GithubService::open(layout.data_dir())?;
+        let github = github_service.snapshot();
+        let mut initial_snapshot = EngineSnapshot {
+            github: github.clone(),
             config: config.clone(),
             state: state.clone(),
             sources: statuses,
@@ -266,10 +286,15 @@ impl Engine {
             update_available: None,
             last_notice: None,
         };
+        github.merge_into(
+            &mut initial_snapshot.catalog_apps,
+            &mut initial_snapshot.manifests,
+        );
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
         let tried_init: BTreeSet<PathBuf> = cached_icons.keys().cloned().collect();
 
         Ok(Arc::new(Self {
+            github_service,
             layout,
             config: RwLock::new(config),
             state: RwLock::new(state),
@@ -294,6 +319,64 @@ impl Engine {
             snapshot_tx,
             snapshot_rx,
         }))
+    }
+
+    pub async fn inspect_github(
+        &self,
+        input: &str,
+        channel: crate::github::GithubChannel,
+    ) -> Result<crate::github::GithubRelease, CoreError> {
+        self.github_service.inspect(input, channel).await
+    }
+
+    pub async fn inspect_github_tag(
+        &self,
+        input: &str,
+        tag: &str,
+        channel: crate::github::GithubChannel,
+    ) -> Result<crate::github::GithubRelease, CoreError> {
+        self.github_service.inspect_tag(input, tag, channel).await
+    }
+
+    pub async fn subscribe_github(
+        &self,
+        recipe: crate::github::GithubRecipe,
+        release: crate::github::GithubRelease,
+    ) -> Result<String, CoreError> {
+        let id = recipe.repository.id();
+        let _guard = self.try_lock_app(&id)?;
+        if self.state.read().await.installed.contains_key(&id)
+            && let Some(old) = self.github_service.snapshot().find(&id)
+            && (old.recipe.mode != recipe.mode
+                || old.recipe.entrypoint != recipe.entrypoint
+                || old.recipe.strip_components != recipe.strip_components)
+        {
+            return Err(CoreError::Update(
+                "应用已安装；不可直接改变安装方式、启动路径或解压层级。请先卸载，或保持原配方。".into(),
+            ));
+        }
+        let id = self.github_service.subscribe(recipe, release).await?;
+        self.publish_snapshot().await;
+        Ok(id)
+    }
+
+    pub async fn refresh_github(&self, force: bool) -> Result<(), CoreError> {
+        let result = self.github_service.refresh(force).await;
+        self.publish_snapshot().await;
+        result
+    }
+
+    pub async fn pause_github(&self, id: &str, paused: bool) -> Result<(), CoreError> {
+        self.github_service.set_paused(id, paused).await?;
+        self.publish_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn remove_github(&self, id: &str) -> Result<(), CoreError> {
+        let _guard = self.try_lock_app(id)?;
+        self.github_service.remove(id).await?;
+        self.publish_snapshot().await;
+        Ok(())
     }
 
     pub fn layout(&self) -> &PathLayout {
@@ -324,7 +407,9 @@ impl Engine {
     async fn publish_snapshot(&self) {
         let tasks = self.tasks.lock().map(|g| g.clone()).unwrap_or_default();
         let icons = Arc::new(self.file_icons.read().await.clone());
-        let snap = EngineSnapshot {
+        let github = self.github_service.snapshot();
+        let mut snap = EngineSnapshot {
+            github: github.clone(),
             config: self.config.read().await.clone(),
             state: self.state.read().await.clone(),
             sources: self.sources.read().await.statuses(),
@@ -340,6 +425,7 @@ impl Engine {
             update_available: self.update_available.read().await.clone(),
             last_notice: self.last_notice.read().await.clone(),
         };
+        github.merge_into(&mut snap.catalog_apps, &mut snap.manifests);
         let _ = self.snapshot_tx.send(snap);
     }
 
@@ -570,6 +656,7 @@ impl Engine {
         }
         self.publish_snapshot().await;
         self.refresh_file_icons().await;
+        self.refresh_github(false).await?;
         Ok(())
     }
 
@@ -760,10 +847,17 @@ impl Engine {
     }
 
     pub async fn update_ui_config(&self, ui: UiConfig) -> Result<(), CoreError> {
-        let mut cfg = self.config.read().await.clone();
-        let index_changed = cfg.ui.index_start_menu != ui.index_start_menu;
-        cfg.ui = ui;
-        self.update_config(cfg).await?;
+        let index_changed = {
+            let mut current = self.config.write().await;
+            let mut next = current.clone();
+            let changed = next.ui.index_start_menu != ui.index_start_menu;
+            next.ui = ui;
+            save_config(&self.layout, &next)?;
+            *current = next;
+            changed
+        };
+        // Presentation preferences must not rebuild transports or discard source health.
+        self.publish_snapshot().await;
         if index_changed {
             self.refresh_start_menu_index().await;
         }
@@ -834,12 +928,9 @@ impl Engine {
     /// Computes the default installation directory for `app_id`.
     pub async fn default_install_dir_for(&self, app_id: &str) -> Result<PathBuf, CoreError> {
         let cfg = self.config.read().await.clone();
-        let manifests = self.manifests.read().await;
-        let manifest = manifests
-            .get(app_id)
-            .ok_or_else(|| CoreError::InstallFailed(format!("manifest for `{app_id}` not loaded")))?;
+        let (_, _, manifest) = self.resolve_install_meta(app_id).await?;
 
-        let subdir = match manifest {
+        let subdir = match &manifest {
             AppManifest::UnityEditor(u) => u.default_subdir.as_str(),
             AppManifest::Portable(p) => p.default_subdir.as_str(),
             AppManifest::Installer(_) => return Ok(self.layout.default_install_root(&cfg)),
@@ -930,9 +1021,31 @@ impl Engine {
 
     /// Installs or upgrades an application from its owning connected source.
     pub async fn install_app(self: &Arc<Self>, req: InstallRequest) -> Result<(), CoreError> {
+        self.install_app_checked(req, None).await
+    }
+
+    /// UI confirmation binds to the exact reviewed package, not whatever latest changes to later.
+    pub async fn install_reviewed_app(
+        self: &Arc<Self>,
+        req: InstallRequest,
+        reviewed: AppManifest,
+    ) -> Result<(), CoreError> {
+        self.install_app_checked(req, Some(reviewed)).await
+    }
+
+    async fn install_app_checked(
+        self: &Arc<Self>,
+        req: InstallRequest,
+        reviewed: Option<AppManifest>,
+    ) -> Result<(), CoreError> {
         let _app_guard = self.try_lock_app(&req.app_id)?;
         let (summary_manifest_path, owning_source_id, manifest) =
             self.resolve_install_meta(&req.app_id).await?;
+        if reviewed.as_ref().is_some_and(|expected| expected != &manifest) {
+            return Err(CoreError::Update(
+                "安装清单在确认期间发生变化，请重新打开安装窗口核对版本与资产。".into(),
+            ));
+        }
         let transport = self.resolve_transport_for(owning_source_id.as_deref()).await?;
 
         let manifest_dir = Path::new(&summary_manifest_path)
@@ -940,7 +1053,7 @@ impl Engine {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
 
-        let target_dir = match req.custom_target_dir {
+        let target_dir = match req.custom_target_dir.as_ref() {
             Some(dir) => PathBuf::from(sanitize_user_path(&dir.to_string_lossy())),
             None => {
                 let installed = self.state.read().await.installed.get(&req.app_id).cloned();
@@ -973,27 +1086,51 @@ impl Engine {
                 downloaded_bytes: 0,
                 total_bytes: None,
                 error: None,
+                install_request: Some(InstallRequest {
+                    custom_target_dir: (!matches!(manifest, AppManifest::Installer(_)))
+                        .then(|| target_dir.clone()),
+                    ..req.clone()
+                }),
             });
         }
         self.publish_snapshot().await;
 
         let on_phase = self.build_phase_callback(&task_id);
-        let ctx = InstallContext {
-            transport: &transport,
-            layout: &self.layout,
-            pool: &self.download_pool,
-            install_queue: &self.install_queue,
-            on_phase: &on_phase,
-            cancel: &cancel,
-        };
-
-        let result = match &manifest {
-            AppManifest::Portable(p) => install_portable(&ctx, p, &manifest_dir, &target_dir).await,
-            AppManifest::UnityEditor(u) => {
-                install_unity(&ctx, u, &manifest_dir, &req.unity_modules, &target_dir).await
+        let engine = Arc::clone(self);
+        let selected_modules = req.unity_modules.clone();
+        let install_cancel = cancel.clone();
+        tracing::info!(app_id = %req.app_id, task_id, target = %target_dir.display(), "installation started");
+        // Supervise the worker so a panic is recorded as a failed task rather than
+        // leaving the UI's task and per-app busy state permanently active.
+        let result = tokio::spawn(async move {
+            let ctx = InstallContext {
+                transport: &transport,
+                layout: &engine.layout,
+                pool: &engine.download_pool,
+                install_queue: &engine.install_queue,
+                on_phase: &on_phase,
+                cancel: &install_cancel,
+            };
+            match &manifest {
+                AppManifest::Portable(p) => install_portable(&ctx, p, &manifest_dir, &target_dir).await,
+                AppManifest::UnityEditor(u) => {
+                    install_unity(&ctx, u, &manifest_dir, &selected_modules, &target_dir).await
+                }
+                AppManifest::Installer(n) => install_native(&ctx, n, &manifest_dir).await,
             }
-            AppManifest::Installer(n) => install_native(&ctx, n, &manifest_dir).await,
-        };
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(CoreError::InstallFailed(format!(
+                "安装后台任务异常终止：{error}。请查看日志中的 panic 报告，再检查并重试。"
+            )))
+        });
+        match &result {
+            Ok(entry) => {
+                tracing::info!(app_id = %req.app_id, task_id, version = %entry.version, "installation files ready")
+            }
+            Err(error) => tracing::error!(app_id = %req.app_id, task_id, %error, "installation failed"),
+        }
 
         self.cancellations.write().await.remove(&task_id);
         self.finalize_install_result(&task_id, &req.app_id, result).await
@@ -1003,6 +1140,17 @@ impl Engine {
         &self,
         app_id: &str,
     ) -> Result<(String, Option<String>, AppManifest), CoreError> {
+        let github = self.github_service.snapshot();
+        if let Some(sub) = github.find(app_id) {
+            if let Some(error) = &sub.error {
+                return Err(CoreError::Update(format!("GitHub 来源需要处理：{error}")));
+            }
+            return Ok((
+                format!("github/{app_id}/manifest.json"),
+                Some(crate::github::GITHUB_SOURCE.into()),
+                crate::github::release_manifest(&sub.recipe, &sub.release)?,
+            ));
+        }
         let catalog_apps = self.catalog_apps.read().await;
         let entry = catalog_apps.iter().find(|a| a.summary.id == app_id);
         let summary_path = entry
@@ -1019,6 +1167,11 @@ impl Engine {
     }
 
     async fn resolve_transport_for(&self, source_id: Option<&str>) -> Result<Arc<dyn Transport>, CoreError> {
+        if source_id == Some(crate::github::GITHUB_SOURCE) {
+            return Ok(Arc::new(drydock_transport::HttpTransport::github(
+                crate::github::GITHUB_SOURCE.into(),
+            )?));
+        }
         let mgr = self.sources.read().await;
         if let Some(sid) = source_id
             && let Some(t) = mgr.transport_by_id(sid)
@@ -1130,10 +1283,19 @@ impl Engine {
                         tried.remove(&exe_path);
                     }
                 }
-                {
+                let persistence = {
                     let mut state = self.state.write().await;
-                    state.installed.insert(app_id.to_owned(), entry);
-                    save_state(&self.layout, &state)?;
+                    let mut next = state.clone();
+                    next.installed.insert(app_id.to_owned(), entry);
+                    save_state(&self.layout, &next).map(|()| *state = next)
+                };
+                if let Err(error) = persistence {
+                    let message = format!(
+                        "应用文件已写入，但保存管理记录失败。请修复数据目录权限或磁盘问题后重试：{error}"
+                    );
+                    self.finish_task(task_id, TaskPhase::Failed, Some(message.clone()))
+                        .await;
+                    return Err(CoreError::InstallFailed(message));
                 }
                 self.finish_task(task_id, TaskPhase::Completed, None).await;
                 self.refresh_file_icons().await;
@@ -1187,6 +1349,14 @@ impl Engine {
         self.publish_snapshot().await;
     }
 
+    /// Clear successes without destroying failed/cancelled tasks and their retry context.
+    pub async fn clear_completed_tasks(&self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.retain(|task| task.phase != TaskPhase::Completed);
+        }
+        self.publish_snapshot().await;
+    }
+
     pub async fn clear_finished_tasks(&self) {
         if let Ok(mut tasks) = self.tasks.lock() {
             tasks.retain(|t| !t.phase.is_terminal());
@@ -1211,6 +1381,8 @@ impl Engine {
     }
 
     pub async fn launch_app(&self, app_id: &str) -> Result<(), CoreError> {
+        let _app_guard = self.try_lock_app(app_id)?;
+        tracing::info!(app_id, "launch requested");
         {
             let state = self.state.read().await;
             let manifests = self.manifests.read().await;
@@ -1978,3 +2150,7 @@ fn load_cached_catalog(layout: &PathLayout, config: &DrydockConfig, state: &Loca
     });
     (filtered_catalog, entries, manifests, icon_paths, icons)
 }
+
+#[cfg(test)]
+#[path = "engine_workflow_tests.rs"]
+mod workflow_tests;

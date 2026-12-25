@@ -19,8 +19,8 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    Window, div, img, px,
+    AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, SharedString, Styled,
+    Subscription, Window, div, img, px,
 };
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::UnboundedSender;
@@ -112,6 +112,10 @@ impl UnityProjectsView {
             ext_exe_input,
             _subscriptions: vec![search_sub],
         }
+    }
+
+    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search_input.read(cx).focus_handle(cx), cx);
     }
 
     fn add_single_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {

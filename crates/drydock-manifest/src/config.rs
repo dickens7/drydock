@@ -122,6 +122,9 @@ pub struct UiConfig {
     pub quick_launch_hotkey: String,
     #[serde(default = "default_true")]
     pub index_start_menu: bool,
+    /// Application library layout; defaults to cards for legacy configurations.
+    #[serde(default = "default_true")]
+    pub app_grid: bool,
 }
 
 fn default_quick_launch_hotkey() -> String {
@@ -135,6 +138,7 @@ impl Default for UiConfig {
             close_to_tray: true,
             quick_launch_hotkey: default_quick_launch_hotkey(),
             index_start_menu: true,
+            app_grid: true,
         }
     }
 }
@@ -238,5 +242,20 @@ impl DrydockConfig {
 
     pub fn to_toml_string(&self) -> Result<String, ManifestError> {
         toml::to_string_pretty(self).map_err(|e| ManifestError::Validation(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod layout_preference_tests {
+    use super::DrydockConfig;
+
+    #[test]
+    fn legacy_config_defaults_to_cards_and_list_preference_roundtrips() {
+        let legacy = DrydockConfig::from_toml_str("schema_version = 1\n[ui]\ntheme = \"dark\"\n").unwrap();
+        assert!(legacy.ui.app_grid);
+        let mut list = legacy;
+        list.ui.app_grid = false;
+        let saved = list.to_toml_string().unwrap();
+        assert!(!DrydockConfig::from_toml_str(&saved).unwrap().ui.app_grid);
     }
 }

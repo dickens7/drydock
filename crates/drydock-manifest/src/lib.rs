@@ -18,7 +18,9 @@ pub use app::{
     AppManifest, Artifact, ArtifactFormat, DetectRule, InstallerManifest, NativeInstallSpec,
     PortableManifest, PortableRelease, UnityBasePackage, UnityEditorManifest, UnityInstallSpec, UnityModule,
 };
-pub use catalog::{AppKind, Catalog, CatalogAppSummary, LauncherPointer};
+pub use catalog::{
+    AppKind, Catalog, CatalogAppSummary, GithubCategory, GithubRecommendation, GithubTeam, LauncherPointer,
+};
 pub use config::{
     BUILTIN_REPOSITORY_ID, BUILTIN_REPOSITORY_URL, CustomLocalApp, DownloadsConfig, DrydockConfig,
     ExternalUnityEditor, PathsConfig, SourceConfig, SourceKind, ThemePreference, UiConfig,

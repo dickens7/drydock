@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use drydock_core::TaskPhase;
-use drydock_manifest::{AppKind, ArtifactFormat, SourceKind};
+use drydock_manifest::SourceKind;
 use drydock_transport::SourceHealth;
 use gpui_kit::{Image, ImageFormat, Window};
 
@@ -91,17 +91,6 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.0} KB", b / KB)
     } else {
         format!("{bytes} B")
-    }
-}
-
-pub fn kind_badge(kind: AppKind, format: Option<ArtifactFormat>) -> &'static str {
-    match kind {
-        AppKind::UnityEditor => "Unity Editor",
-        AppKind::Portable => match format {
-            Some(ArtifactFormat::RawExe) => "单文件 EXE",
-            _ => "绿色便携包",
-        },
-        AppKind::Installer => "静默安装器",
     }
 }
 

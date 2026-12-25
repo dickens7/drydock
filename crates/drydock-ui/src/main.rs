@@ -6,7 +6,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod app;
+mod design;
+mod diagnostics;
 mod format;
+mod github_view;
 mod packager_view;
 mod quick_launcher;
 mod unity_projects_view;
@@ -66,38 +69,28 @@ struct Cli {
     /// Internal self-update flag: previous process PID to wait for before cleanup
     #[arg(long, hide = true)]
     wait_pid: Option<u32>,
+
+    /// Developer-only isolated UI preview; requires a marked disposable root.
+    #[arg(long, hide = true)]
+    ui_preview: bool,
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+    if cli.ui_preview
+        && (!cfg!(debug_assertions)
+            || cli
+                .root
+                .as_ref()
+                .is_none_or(|root| !root.is_absolute() || !root.join(".drydock-ui-preview").is_file()))
+    {
+        eprintln!("UI preview requires a debug build and an explicit root containing .drydock-ui-preview");
+        return;
+    }
 
     if cli.cleanup_old {
         cleanup_old_binaries(cli.wait_pid);
     }
-
-    let instance_request = if cli.pack {
-        InstanceRequest::ShowPackagerWindow
-    } else {
-        InstanceRequest::ShowMainWindow
-    };
-    let single_guard = match SingleInstanceGuard::acquire_with_request(instance_request) {
-        Ok(Some(guard)) => Arc::new(Mutex::new(Some(guard))),
-        Ok(None) => {
-            tracing::info!("another Drydock instance is already running; signalled wakeup and exiting");
-            return;
-        }
-        Err(e) => {
-            tracing::error!("failed to acquire or contact the Drydock instance: {e}");
-            return;
-        }
-    };
 
     let layout = match PathLayout::detect(cli.portable, cli.root) {
         Ok(l) => l,
@@ -107,10 +100,33 @@ fn main() {
         }
     };
 
+    let session_log = diagnostics::init(layout.data_dir());
+    let startup_preview = cli.ui_preview;
+    let instance_request = if cli.pack {
+        InstanceRequest::ShowPackagerWindow
+    } else {
+        InstanceRequest::ShowMainWindow
+    };
+    let single_guard = if cli.ui_preview {
+        Arc::new(Mutex::new(None))
+    } else {
+        match SingleInstanceGuard::acquire_with_request(instance_request) {
+            Ok(Some(guard)) => Arc::new(Mutex::new(Some(guard))),
+            Ok(None) => {
+                tracing::info!("another Drydock instance is already running; signalled wakeup and exiting");
+                return;
+            }
+            Err(e) => {
+                tracing::error!("failed to acquire or contact the Drydock instance: {e}");
+                return;
+            }
+        }
+    };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("failed to start tokio runtime: {e}");
+            diagnostics::fatal("无法启动后台运行时", &e, session_log.as_deref(), startup_preview);
             return;
         }
     };
@@ -122,7 +138,12 @@ fn main() {
         match Engine::open(layout) {
             Ok(eng) => eng,
             Err(e) => {
-                eprintln!("failed to initialize Drydock engine: {e}");
+                diagnostics::fatal(
+                    "无法读取应用配置或安装状态",
+                    &e,
+                    session_log.as_deref(),
+                    startup_preview,
+                );
                 return;
             }
         }
@@ -139,13 +160,15 @@ fn main() {
 
     // Forward subsequent launches to the requested page in this instance.
     let wake_tx = desktop_tx.clone();
-    SingleInstanceGuard::spawn_request_listener(move |request| {
-        let event = match request {
-            InstanceRequest::ShowMainWindow => DesktopEvent::ShowMainWindow,
-            InstanceRequest::ShowPackagerWindow => DesktopEvent::ShowPackagerWindow,
-        };
-        let _ = wake_tx.send(event);
-    });
+    if !cli.ui_preview {
+        SingleInstanceGuard::spawn_request_listener(move |request| {
+            let event = match request {
+                InstanceRequest::ShowMainWindow => DesktopEvent::ShowMainWindow,
+                InstanceRequest::ShowPackagerWindow => DesktopEvent::ShowPackagerWindow,
+            };
+            let _ = wake_tx.send(event);
+        });
+    }
 
     // Keep tray "Recent Apps" submenu synced whenever engine snapshots change.
     {
@@ -169,6 +192,10 @@ fn main() {
         gpui_kit::init(cx);
 
         let mut options = TitleBar::window_options();
+        options.window_min_size = Some(Size {
+            width: px(800.0),
+            height: px(560.0),
+        });
         options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
             None,
             Size {

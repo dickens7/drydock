@@ -1545,6 +1545,7 @@ dependencies = [
  "drydock-win",
  "hex",
  "pinyin",
+ "reqwest",
  "semver",
  "serde",
  "serde_json",

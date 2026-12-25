@@ -2,8 +2,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod archive;
+pub mod archive_layout;
 pub mod engine;
 pub mod error;
+pub mod github;
 pub mod installer;
 pub mod packager;
 pub mod paths;
@@ -13,6 +15,9 @@ pub mod search;
 pub mod state_store;
 pub mod unity_projects;
 pub mod updater;
+pub mod workflow;
+
+pub use workflow::{is_newer_version, set_unity_module_selected, task_progress};
 
 pub use archive::{compute_file_sha256, extract_archive, verify_file_sha256};
 pub use engine::{
@@ -35,6 +40,9 @@ pub use unity_projects::{
     parse_unity_project_version, resolve_unity_exe_path, scan_unity_projects_in_workspace,
 };
 pub use updater::{EMBEDDED_UPDATE_PUBLIC_KEY, UpdateAvailable};
+
+#[cfg(test)]
+mod unity_selection_tests;
 
 #[cfg(test)]
 mod tests {
@@ -105,6 +113,9 @@ mod tests {
             repo_name: "Test Repo".to_owned(),
             generated_at: Utc::now(),
             launcher: None,
+            github_apps: vec![],
+            github_categories: vec![],
+            github_teams: vec![],
             apps: vec![CatalogAppSummary {
                 id: "shader-checker".to_owned(),
                 name: "Shader Checker".to_owned(),

@@ -9,8 +9,8 @@ use chrono::Utc;
 use drydock_manifest::{
     AppKind, AppManifest, Artifact, ArtifactFormat, CURRENT_SCHEMA_VERSION, Catalog, CatalogAppSummary,
     ChannelRelease, LauncherManifest, LauncherPointer, PlatformBundle, PortableManifest, PortableRelease,
-    SignedArtifact, SignedKeypair, UnityBasePackage, UnityEditorManifest, UnityInstallSpec, UnityModule,
-    sha256_hex, sign_bytes_base64, sign_sha256_hex_base64, validate_app_id, validate_rel_path,
+    SignedArtifact, SignedKeypair, sha256_hex, sign_bytes_base64, sign_sha256_hex_base64, validate_app_id,
+    validate_rel_path,
 };
 use semver::Version;
 use tempfile::NamedTempFile;
@@ -18,6 +18,24 @@ use tempfile::NamedTempFile;
 use crate::archive::compute_file_sha256;
 use crate::error::CoreError;
 use crate::state_store::write_atomic;
+
+#[path = "unity_module_scan.rs"]
+mod unity_module_scan;
+pub use unity_module_scan::{UnityModuleCandidate, UnityPackageScan, scan_unity_package};
+
+#[path = "unity_import.rs"]
+mod unity_import;
+pub use unity_import::publish_unity_package;
+
+#[path = "repository.rs"]
+mod repository;
+#[path = "repository_github.rs"]
+mod repository_github;
+pub use repository::{
+    RemovePublishedRequest, RemovePublishedResult, RepairUnityRequest, RepairUnityResult, RepositoryApp,
+    RepositoryInventory, inspect_repository, remove_published, repair_unity_publication,
+};
+pub use repository_github::{catalog_fingerprint, set_github_directory, set_github_recommendation};
 
 static PACKAGE_WRITES: Mutex<()> = Mutex::new(());
 
@@ -549,247 +567,24 @@ pub fn pack_portable(opts: &PortablePackOptions) -> Result<PathBuf, CoreError> {
     write_portable_manifest(&mut manifest, release, previous, &opts.out_dir)
 }
 
-/// Scans a directory containing official Unity NSIS `.exe` installers & Android SDK/NDK/JDK
-/// archives and writes `manifest.json`.
+/// Generate a Unity manifest using the same metadata discovery rules as the UI.
+/// This legacy CLI operation writes a manifest only; it does not publish a catalog.
 pub fn pack_unity(version: &str, changeset: Option<String>, dir: &Path) -> Result<PathBuf, CoreError> {
     validate_package_version(version)?;
+    let scan = scan_unity_package(dir)?;
+    scan.ensure_publishable()?;
+    if scan.version != version.trim().to_ascii_lowercase() {
+        return Err(CoreError::InstallFailed(format!(
+            "Unity version mismatch: requested {version}, detected {}",
+            scan.version
+        )));
+    }
     let _guard = lock_package_writes(dir)?;
-    let mut base_file: Option<(String, PathBuf)> = None;
-    let mut modules = Vec::new();
-
-    for entry in fs::read_dir(dir).map_err(|e| CoreError::io_path("读取 Unity 目录", dir, e))? {
-        let entry = entry.map_err(|e| CoreError::io_path("遍历 Unity 目录", dir, e))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        let lower = fname.to_ascii_lowercase();
-
-        if lower.starts_with("unitysetup64") && lower.ends_with(".exe") {
-            base_file = Some((fname, path));
-            continue;
-        }
-
-        if let Some(module) = classify_unity_module(&fname, &path)? {
-            modules.push(module);
-        }
-    }
-
-    let (base_name, base_path) = base_file
-        .ok_or_else(|| CoreError::InstallFailed("目录中未找到 `UnitySetup64*.exe` 主安装包".into()))?;
-
-    let base_size = fs::metadata(&base_path)
-        .map_err(|e| CoreError::io_path("读取主安装包信息", &base_path, e))?
-        .len();
-    let base_sha = compute_file_sha256(&base_path)?;
-
-    let app_id = format!("unity-{}", version.to_ascii_lowercase());
-    validate_app_id(&app_id)?;
-
-    let manifest = AppManifest::UnityEditor(UnityEditorManifest {
-        schema_version: CURRENT_SCHEMA_VERSION,
-        id: app_id,
-        name: format!("Unity {version}"),
-        version: version.to_owned(),
-        changeset: changeset.filter(|s| !s.trim().is_empty()),
-        default_subdir: format!("Unity/{version}"),
-        allow_custom_dir: true,
-        entrypoint: "Editor/Unity.exe".to_owned(),
-        base: UnityBasePackage {
-            artifact: Artifact {
-                url: base_name,
-                format: ArtifactFormat::Exe,
-                size: base_size,
-                uncompressed_size: None,
-                sha256: base_sha,
-            },
-            install: UnityInstallSpec::NsisInstaller {
-                requires_elevation: true,
-                silent_args: vec!["/S".to_owned()],
-                dir_flag_prefix: "/D=".to_owned(),
-                success_exit_codes: vec![0],
-            },
-        },
-        modules,
-    });
-
-    let out_manifest = dir.join("manifest.json");
-    manifest.validate()?;
-    let bytes = serde_json::to_vec_pretty(&manifest)?;
-    write_atomic(&out_manifest, &bytes)?;
-    Ok(out_manifest)
-}
-
-fn classify_unity_module(fname: &str, path: &Path) -> Result<Option<UnityModule>, CoreError> {
-    let lower = fname.to_ascii_lowercase();
-    let size = fs::metadata(path)
-        .map_err(|e| CoreError::io_path("读取模块文件信息", path, e))?
-        .len();
-
-    if lower.ends_with(".exe") && lower.contains("android") {
-        return Ok(Some(nsis_module(
-            "android",
-            "Android Build Support",
-            "Unity 官方 Android 构建支持安装包",
-            true,
-            vec![],
-            fname,
-            size,
-            compute_file_sha256(path)?,
-        )));
-    }
-    if lower.ends_with(".exe") && lower.contains("windows") && lower.contains("il2cpp") {
-        return Ok(Some(nsis_module(
-            "windows-il2cpp",
-            "Windows Build Support (IL2CPP)",
-            "Unity 官方 Windows IL2CPP 构建支持安装包",
-            true,
-            vec!["vs-build-tools-2022".to_owned()],
-            fname,
-            size,
-            compute_file_sha256(path)?,
-        )));
-    }
-    if lower.ends_with(".exe") && lower.contains("webgl") {
-        return Ok(Some(nsis_module(
-            "webgl",
-            "WebGL Build Support",
-            "Unity 官方 WebGL 构建支持安装包",
-            false,
-            vec![],
-            fname,
-            size,
-            compute_file_sha256(path)?,
-        )));
-    }
-
-    let archive_fmt = if lower.ends_with(".tar.zst") {
-        Some(ArtifactFormat::TarZst)
-    } else if lower.ends_with(".zip") {
-        Some(ArtifactFormat::Zip)
-    } else {
-        None
-    };
-
-    if let Some(format) = archive_fmt {
-        if lower.contains("ndk") {
-            return Ok(Some(android_archive_module(
-                "android-ndk",
-                "Android NDK",
-                "Android NDK 离线工具包",
-                "android-ndk",
-                "Editor/Data/PlaybackEngines/AndroidPlayer/NDK",
-                1,
-                fname,
-                format,
-                size,
-                compute_file_sha256(path)?,
-            )));
-        }
-        if lower.contains("jdk") || lower.contains("openjdk") {
-            return Ok(Some(android_archive_module(
-                "android-open-jdk",
-                "OpenJDK",
-                "Android 构建所需 OpenJDK 工具包",
-                "android-open-jdk",
-                "Editor/Data/PlaybackEngines/AndroidPlayer/OpenJDK",
-                1,
-                fname,
-                format,
-                size,
-                compute_file_sha256(path)?,
-            )));
-        }
-        if lower.contains("sdk") {
-            return Ok(Some(android_archive_module(
-                "android-sdk",
-                "Android SDK",
-                "Android SDK 离线工具包",
-                "android-sdk-platform-tools",
-                "Editor/Data/PlaybackEngines/AndroidPlayer/SDK",
-                0,
-                fname,
-                format,
-                size,
-                compute_file_sha256(path)?,
-            )));
-        }
-    }
-
-    Ok(None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn nsis_module(
-    id: &str,
-    name: &str,
-    description: &str,
-    default_selected: bool,
-    prerequisites: Vec<String>,
-    fname: &str,
-    size: u64,
-    sha256: String,
-) -> UnityModule {
-    UnityModule {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        description: description.to_owned(),
-        parent: None,
-        default_selected,
-        depends_on: vec![],
-        prerequisites,
-        unity_hub_id: Some(id.to_owned()),
-        artifact: Artifact {
-            url: fname.to_owned(),
-            format: ArtifactFormat::Exe,
-            size,
-            uncompressed_size: None,
-            sha256,
-        },
-        install: UnityInstallSpec::NsisInstaller {
-            requires_elevation: true,
-            silent_args: vec!["/S".to_owned()],
-            dir_flag_prefix: "/D=".to_owned(),
-            success_exit_codes: vec![0],
-        },
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn android_archive_module(
-    id: &str,
-    name: &str,
-    description: &str,
-    hub_id: &str,
-    extract_to: &str,
-    strip_components: usize,
-    fname: &str,
-    format: ArtifactFormat,
-    size: u64,
-    sha256: String,
-) -> UnityModule {
-    UnityModule {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        description: description.to_owned(),
-        parent: Some("android".to_owned()),
-        default_selected: true,
-        depends_on: vec!["android".to_owned()],
-        prerequisites: vec![],
-        unity_hub_id: Some(hub_id.to_owned()),
-        artifact: Artifact {
-            url: fname.to_owned(),
-            format,
-            size,
-            uncompressed_size: None,
-            sha256,
-        },
-        install: UnityInstallSpec::Archive {
-            extract_to: extract_to.to_owned(),
-            strip_components,
-        },
-    }
+    let manifest = unity_import::manifest_from_scan(&scan, dir, changeset)?;
+    let bytes = serde_json::to_vec_pretty(&AppManifest::UnityEditor(manifest))?;
+    let path = dir.join("manifest.json");
+    write_atomic(&path, &bytes)?;
+    Ok(path)
 }
 
 /// Generates signed `launcher.json` + `launcher.json.sig` for Drydock self-updates.
@@ -986,12 +781,33 @@ pub fn build_catalog(
     };
 
     let count = apps.len();
+    // Preserve repository-curated GitHub recommendations when rebuilding the app index.
+    let existing_catalog_path = repo_dir.join("catalog.json");
+    let (github_apps, github_categories, github_teams) = if existing_catalog_path.is_file() {
+        let existing_bytes = fs::read(&existing_catalog_path)
+            .map_err(|error| CoreError::io_path("读取现有 catalog.json", &existing_catalog_path, error))?;
+        let existing = Catalog::from_json_bytes(&existing_bytes).map_err(|error| {
+            CoreError::InstallFailed(format!(
+                "现有 catalog.json 无法解析，拒绝在重建索引时丢弃团队 GitHub 配置：{error}"
+            ))
+        })?;
+        (
+            existing.github_apps,
+            existing.github_categories,
+            existing.github_teams,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     let catalog = Catalog {
         schema_version: CURRENT_SCHEMA_VERSION,
         repo_name: repo_name.to_owned(),
         generated_at: Utc::now(),
         launcher,
         apps,
+        github_apps,
+        github_categories,
+        github_teams,
     };
 
     catalog.validate()?;
@@ -1329,3 +1145,11 @@ mod tests {
         fs::remove_dir(&junction).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "unity_import_tests.rs"]
+mod unity_import_tests;
+
+#[cfg(test)]
+#[path = "unity_module_catalog_tests.rs"]
+mod unity_module_catalog_tests;
