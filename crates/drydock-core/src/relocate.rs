@@ -102,6 +102,10 @@ impl PreparedRelocation {
                 "应用安装状态在迁移期间发生变化，请重试".into(),
             ));
         }
+        // Recheck both names as in prepare. The path saved to state can still use
+        // a Windows 8.3 alias even though canonicalization expanded the copy target.
+        let stored_path = layout.resolve_stored_path(&self.stored_destination);
+        layout.validate_install_target(&self.app_id, &stored_path, state)?;
         validate_relocation_target(&self.app_id, &self.destination, state, layout)?;
         if let Some(entry) = state.installed.get_mut(&self.app_id) {
             entry.install_dir = self.stored_destination.clone();
@@ -441,6 +445,30 @@ mod tests {
         assert_eq!(fs::read(source.join("app.exe")).unwrap(), b"application");
         assert_eq!(state, state_before_commit);
         assert_eq!(load_state(&layout).unwrap(), state_before_commit);
+    }
+
+    #[test]
+    fn commit_rejects_new_child_of_stored_destination() {
+        let root = TempDir::new().unwrap();
+        let (layout, mut state, source) = installation(root.path());
+        let target = root.path().join("moved");
+        let mut prepared = PreparedRelocation::prepare("example", &target, &state, &layout).unwrap();
+        let mut other = state.installed["example"].clone();
+        other.install_dir = layout.to_stored_path(&target.join("child"));
+        state.installed.insert("other".into(), other);
+        save_state(&layout, &state).unwrap();
+        let before = state.clone();
+
+        assert!(matches!(
+            prepared.commit(&mut state, &layout),
+            Err(CoreError::InvalidInstallDir { .. })
+        ));
+        drop(prepared);
+
+        assert!(!target.exists());
+        assert_eq!(fs::read(source.join("app.exe")).unwrap(), b"application");
+        assert_eq!(state, before);
+        assert_eq!(load_state(&layout).unwrap(), before);
     }
 
     #[test]

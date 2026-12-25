@@ -55,7 +55,7 @@ iconutil -c icns "$work/Drydock.iconset" -o "$res/Drydock.icns"
 
 # Sign nested code first. Local ad-hoc signatures require no account credentials.
 for program in Drydock freesyncd; do
-    lipo -verify_arch "$arch" "$contents/MacOS/$program"
+    lipo "$contents/MacOS/$program" -verify_arch "$arch"
 done
 codesign --force --sign - --timestamp=none --identifier com.dickens7.drydock.freesyncd "$contents/MacOS/freesyncd"
 codesign --force --sign - --timestamp=none "$app"
