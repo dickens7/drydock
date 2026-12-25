@@ -34,11 +34,23 @@ A fast Windows-first application & Unity Editor launcher built with Rust and [`g
 - [Modal workflows, card/list layouts and publishing management](docs/PUBLISHING_WORKBENCH.md)
 - [Unity offline bundle import and publishing](docs/UNITY_OFFLINE_IMPORT.md)
 
-## Workspace 03
+## Workspace 06
 
-Launch the current desktop build with `Start-Drydock.cmd` (or `Start-Drydock.cmd -Pack` for publishing). The launcher warns about older running instances instead of silently showing them. The canonical executable is `target/debug/drydock.exe`; the title bar identifies this design as **WORKSPACE 03**.
+Run `Start-Drydock.cmd` to open the desktop or `Start-Drydock.cmd -Pack` to open the publishing center. The launcher applies a verified pending build after all running instances exit. If a previous version is in the tray, finish any active tasks and exit it first. Select the version at the bottom right to copy the running build and its paths.
 
-See [Workspace 03 design and interaction notes](docs/WORKSPACE03.md).
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+K | Open quick launch. In the popup, Ctrl+1 through Ctrl+4 select all results, runnable apps, Unity projects, or catalog apps. |
+| Ctrl+F | Focus search in the library, catalog, Unity projects, local apps, or GitHub subscriptions. |
+| Enter | In the library or catalog, review a single search match. In quick launch, activate the highlighted result. |
+| Ctrl+B | Collapse or expand the sidebar when the window has room. Small windows use the icon rail automatically. |
+| Ctrl+1 through Ctrl+6 | Go to installed apps, discovery, Unity, local apps, tasks, or settings. |
+| Ctrl+7 or Ctrl+8 | Open GitHub subscriptions or the publishing center. |
+| F5 | Refresh distribution sources. |
+
+Personal subscriptions and team recommendations are separate. To maintain recommendations, select a repository under **发布中心**, read its inventory, then open **团队推荐**. To subscribe for yourself, open **GitHub 订阅** and review the release asset and installation rules.
+
+[Earlier workspace notes](docs/WORKSPACE03.md)
 
 ## Quick Start
 

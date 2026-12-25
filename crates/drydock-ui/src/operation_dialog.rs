@@ -26,7 +26,7 @@ impl Render for OperationDialog {
                         app.render_unity_install_panel(
                             dialog,
                             manifest,
-                            (height - 380.0).clamp(72.0, 244.0),
+                            (height - 302.0).clamp(96.0, 390.0),
                             cx,
                         )
                         .into_any_element()
@@ -82,7 +82,9 @@ impl DrydockApp {
             let owner = weak.clone();
             let width = (f32::from(window.viewport_size().width) - 64.0).clamp(360.0, 720.0);
             dialog
-                .margin_top(px(12.0))
+                .margin_top(px(
+                    ((f32::from(window.viewport_size().height) - 740.0) * 0.22).clamp(12.0, 80.0)
+                ))
                 .title(title)
                 .width(px(width))
                 .overlay_closable(false)

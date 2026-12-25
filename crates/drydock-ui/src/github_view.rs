@@ -15,8 +15,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -40,6 +40,8 @@ pub struct GithubView {
     inspected: Option<(GithubRepository, GithubChannel, GithubRelease)>,
     trusted: bool,
     form_open: bool,
+    team_view: bool,
+    search: Entity<InputState>,
     notes_open: bool,
     all_assets: bool,
     selected_team: Option<String>,
@@ -68,7 +70,12 @@ impl GithubView {
         let keep = mk("更新时保留的相对路径，用逗号分隔，如 data,settings.json");
         let minimum_version = mk("最低允许版本，例如 1.2.0；留空不限制");
         let recommended_version = mk("团队推荐版本，例如 1.4.2；仅提示，不强制降级");
-        let mut subscriptions = Vec::new();
+        let search = mk("按名称或 GitHub 仓库搜索");
+        let mut subscriptions = vec![cx.subscribe_in(&search, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })];
         for input in [
             &repository,
             &display_name,
@@ -102,7 +109,7 @@ impl GithubView {
             }
         })
         .detach();
-        let form_open = snapshot.github.subscriptions.is_empty();
+
         Self {
             engine,
             tokio,
@@ -120,7 +127,9 @@ impl GithubView {
             mode: GithubInstallMode::PortableZip,
             inspected: None,
             trusted: false,
-            form_open,
+            form_open: false,
+            team_view: false,
+            search,
             notes_open: false,
             all_assets: false,
             selected_team: None,
@@ -130,6 +139,43 @@ impl GithubView {
             notice: None,
             _subscriptions: subscriptions,
         }
+    }
+    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = if self.form_open {
+            &self.repository
+        } else {
+            &self.search
+        };
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+    }
+
+    fn begin_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.inspected = None;
+        self.zip_inspection = None;
+        self.notice = None;
+        self.trusted = false;
+        self.notes_open = false;
+        self.all_assets = false;
+        self.mode = GithubInstallMode::PortableZip;
+        self.channel = GithubChannel::Stable;
+        for field in [
+            &self.repository,
+            &self.display_name,
+            &self.pattern,
+            &self.entrypoint,
+            &self.strip,
+            &self.keep,
+            &self.minimum_version,
+            &self.recommended_version,
+        ] {
+            field.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.form_open = true;
+        self.focus_search(window, cx);
+        cx.notify();
     }
     fn active_release(&self, cx: &Context<Self>) -> Option<&GithubRelease> {
         let parsed = GithubRepository::parse(&self.repository.read(cx).value()).ok()?;
@@ -306,6 +352,7 @@ impl GithubView {
         success: String,
         cx: &mut Context<Self>,
     ) {
+        let saving = self.form_open;
         self.busy = true;
         self.notice = None;
         cx.notify();
@@ -317,6 +364,11 @@ impl GithubView {
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
                 view.snapshot = view.engine.snapshot();
+                if saving && result.is_ok() {
+                    view.form_open = false;
+                    view.team_view = false;
+                    view.trusted = false;
+                }
                 view.notice = Some(match result {
                     Ok(()) => (true, success),
                     Err(error) => (false, error),
@@ -349,6 +401,7 @@ impl GithubView {
         }
         self.form_open = true;
         self.trusted = false;
+        self.zip_inspection = None;
         self.channel = if item.channel == "preview" {
             GithubChannel::Preview
         } else {
@@ -544,17 +597,17 @@ impl GithubView {
             );
         }
         v_flex().w_full().p_5().gap_4().rounded_xl().border_1().border_color(cx.theme().border).bg(cx.theme().secondary)
-            .child(div().text_lg().font_semibold().child("添加或编辑项目订阅"))
+            .child(div().text_lg().font_semibold().child("订阅设置"))
             .child(h_flex().gap_3().items_end().flex_wrap()
-                .child(self.field("1 · GitHub 项目",&self.repository,cx))
-                .child(Button::new("gh-inspect").outline().icon(IconName::Search).label("读取 Release").loading(self.busy).disabled(self.busy)
+                .child(self.field("1    GitHub 仓库",&self.repository,cx))
+                .child(Button::new("gh-inspect").primary().icon(IconName::Search).label("读取 Release").loading(self.busy).disabled(self.busy)
                     .on_click(cx.listener(|this,_,window,cx|this.inspect(window,cx)))))
             .child(h_flex().gap_2().flex_wrap().items_center()
                 .child(Button::new("gh-stable").small().label("稳定版").disabled(self.busy).when(self.channel==GithubChannel::Stable,|b|b.primary()).when(self.channel!=GithubChannel::Stable,|b|b.ghost())
                     .on_click(cx.listener(|this,_,_,cx|{this.channel=GithubChannel::Stable;this.trusted=false;cx.notify();})))
                 .child(Button::new("gh-preview").small().label("包含预发布").disabled(self.busy).when(self.channel==GithubChannel::Preview,|b|b.primary()).when(self.channel!=GithubChannel::Preview,|b|b.ghost())
                     .on_click(cx.listener(|this,_,_,cx|{this.channel=GithubChannel::Preview;this.trusted=false;cx.notify();})))
-                .child(design::section_label("公开项目 · 不需要把安装包重新打包到内网",cx)))
+                .child(design::section_label("仅支持公开仓库，读取信息不会安装应用。",cx)))
             .when_some(release,|form,release|form
                 .child(h_flex().gap_2().items_center().child(div().text_sm().font_semibold().child(format!("2 · {} · {} 个资产",release.tag_name,release.assets.len())))
                     .child(Button::new("gh-notes").ghost().small().label("发行说明").on_click(cx.listener(|this,_,_,cx|{this.notes_open = !this.notes_open;cx.notify();}))))
@@ -564,7 +617,7 @@ impl GithubView {
                 .child(assets)
                 .child(design::section_label("默认只列出可接入的 Windows / 未标记平台的 ZIP、EXE、MSI；仍需核对文件名中的架构。", cx))
                 .child(h_flex().gap_3().flex_wrap().child(self.field("显示名称",&self.display_name,cx)).child(self.field("资产文件名规则 · * 匹配版本号",&self.pattern,cx)))
-                .child(design::section_label("3 · 明确安装方式，不会从 EXE 扩展名猜测",cx)).child(modes)
+                .child(design::section_label("3    选择安装方式并核对保留路径",cx)).child(modes)
                 .when(self.mode.portable(),|form|form
                     .child(h_flex().gap_3().flex_wrap().child(self.field("安装后的相对启动路径",&self.entrypoint,cx)).child(self.field("ZIP 解压时去掉的顶层目录数",&self.strip,cx)))
                     .child(self.field("更新时保留的配置 / 数据路径（可选）",&self.keep,cx)))
@@ -731,9 +784,17 @@ impl GithubView {
 }
 impl Render for GithubView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value().to_string();
+        let matches =
+            |name: &str, repo: &str| drydock_core::matches_pinyin_query(query.trim(), name, &[repo]);
         let mut list = v_flex().gap_3();
-        for item in &self.snapshot.github.subscriptions {
-            list = list.child(self.render_subscription(item, cx));
+        let subscriptions = &self.snapshot.github.subscriptions;
+        let mut matching = 0;
+        for item in subscriptions {
+            if matches(&item.recipe.name, &item.recipe.repository.slug()) {
+                matching += 1;
+                list = list.child(self.render_subscription(item, cx));
+            }
         }
         let catalog = self.snapshot.catalog.as_ref();
         let all_recommendations = catalog
@@ -747,6 +808,7 @@ impl Render for GithubView {
             .unwrap_or_default();
         let recommendations: Vec<_> = all_recommendations
             .iter()
+            .filter(|item| matches(&item.name, &item.repository))
             .filter(|item| {
                 self.selected_team
                     .as_ref()
@@ -899,29 +961,226 @@ impl Render for GithubView {
                         ),
                 );
         }
-        v_flex().w_full().min_w_0().flex_shrink_0().gap_5()
-            .child(h_flex().gap_3().items_center().flex_wrap()
-                .child(v_flex().flex_1().gap_1().child(div().text_2xl().font_bold().child("GitHub 应用源"))
-                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child("直接订阅 Release，按你的安装规则管理版本。检查更新不等于自动安装。")))
-                .child(Button::new("gh-check-all").outline().icon(IconName::RefreshCw).label("检查更新").disabled(self.busy).loading(self.busy).on_click(cx.listener(|this,_,_,cx|this.refresh(cx))))
-                .child(Button::new("gh-add").primary().icon(IconName::Plus).label(if self.form_open{"收起编辑"}else{"添加项目"}).disabled(self.busy)
-                    .on_click(cx.listener(|this,_,_,cx|{this.form_open = !this.form_open;cx.notify();}))))
-            .when_some(self.notice.clone(),|body,(ok,message)|body.child(h_flex().gap_2().p_3().rounded_lg().bg(cx.theme().secondary)
-                .child(Icon::new(if ok{IconName::Info}else{IconName::TriangleAlert}).small())
-                .child(div().flex_1().text_sm().child(message))))
-            .when(self.form_open,|body|body.child(self.render_form(cx)))
-            .child(v_flex().gap_2()
-                .child(h_flex().gap_2().items_center()
-                    .child(design::section_label(format!("团队推荐 · {} 个项目", recommendations.len()), cx))
-                    .child(design::section_label("来自共享仓库 catalog.json", cx)))
-                .when(!categories.is_empty(), |body| body.child(category_filters))
-                .when(!teams.is_empty(), |body| body.child(team_filters))
-                .when(recommendations.is_empty(), |body| body.child(div().p_3().rounded_lg().bg(cx.theme().secondary)
-                    .text_sm().text_color(cx.theme().muted_foreground)
-                    .child("当前仓库没有提供团队 GitHub 推荐。管理员可在共享仓库 catalog.json 的 github_apps 字段维护。")))
-                .child(team_list))
-            .child(h_flex().gap_2().items_center().child(design::section_label(format!("我的订阅 · {} 个项目",self.snapshot.github.subscriptions.len()),cx)))
-            .child(list)
-            .when(self.snapshot.github.subscriptions.is_empty(),|body|body.child(div().p_5().text_sm().text_color(cx.theme().muted_foreground).child("尚未订阅项目。添加公开仓库后，先核对发布资产；源码仓库不一定提供适合 Windows 的可运行程序。")))
+        let heading = h_flex()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .child(design::heading(
+                "GitHub 订阅",
+                if self.form_open {
+                    "读取发行信息，核对安装文件和规则后保存。"
+                } else {
+                    "按项目检查新版本，安装和更新由你确认。"
+                },
+                cx,
+            ))
+            .when(self.form_open, |h| {
+                h.child(
+                    Button::new("gh-back")
+                        .outline()
+                        .icon(IconName::ArrowLeft)
+                        .label("返回列表")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.form_open = false;
+                            this.trusted = false;
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!self.form_open, |h| {
+                h.child(
+                    h_flex()
+                        .gap_2()
+                        .when(!subscriptions.is_empty(), |r| {
+                            r.child(
+                                Button::new("gh-check-all")
+                                    .outline()
+                                    .icon(IconName::RefreshCw)
+                                    .label("检查更新")
+                                    .disabled(self.busy)
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("gh-add")
+                                .primary()
+                                .icon(IconName::Plus)
+                                .label("添加订阅")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, w, cx| this.begin_subscription(w, cx))),
+                        ),
+                )
+            });
+        let view = v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap_4()
+            .child(heading)
+            .when_some(self.notice.clone(), |b, (ok, message)| {
+                let tone = if ok {
+                    cx.theme().primary
+                } else {
+                    cx.theme().warning
+                };
+                b.child(
+                    h_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(design::wash(tone, 0.1))
+                        .items_center()
+                        .child(
+                            Icon::new(if ok {
+                                IconName::Info
+                            } else {
+                                IconName::TriangleAlert
+                            })
+                            .small()
+                            .text_color(tone),
+                        )
+                        .child(div().flex_1().min_w_0().text_sm().child(message))
+                        .child(
+                            Button::new("gh-notice-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .tooltip("关闭提示")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            });
+        if self.form_open {
+            return view.child(self.render_form(cx));
+        }
+        let nav = design::segment(cx)
+            .child(
+                design::segment_button(
+                    "subscriptions",
+                    format!("我的订阅  {}", subscriptions.len()),
+                    !self.team_view,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.team_view = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                design::segment_button(
+                    "recommendations",
+                    format!("团队推荐  {}", all_recommendations.len()),
+                    self.team_view,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.team_view = true;
+                    cx.notify();
+                })),
+            );
+        let view = view.child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .justify_between()
+                .child(nav)
+                .child(
+                    div().w(px(270.0)).child(
+                        Input::new(&self.search)
+                            .prefix(Icon::new(IconName::Search).small())
+                            .cleanable(true),
+                    ),
+                ),
+        );
+        if self.team_view {
+            let filtering =
+                !query.is_empty() || self.selected_category.is_some() || self.selected_team.is_some();
+            return view
+                .when(!categories.is_empty(), |b| b.child(category_filters))
+                .when(!teams.is_empty(), |b| b.child(team_filters))
+                .when(recommendations.is_empty(), |b| {
+                    b.child(
+                        design::surface(cx)
+                            .child(design::empty(
+                                IconName::Github,
+                                if filtering {
+                                    "没有匹配的推荐"
+                                } else {
+                                    "暂无团队推荐"
+                                },
+                                if filtering {
+                                    "调整分类和团队，或清除搜索条件。"
+                                } else {
+                                    "同步仓库获取团队推荐，也可以直接添加公开仓库。"
+                                },
+                                cx,
+                            ))
+                            .when(filtering, |s| {
+                                s.child(
+                                    h_flex().justify_center().child(
+                                        Button::new("reset-recommendations")
+                                            .outline()
+                                            .label("清除搜索和筛选")
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.selected_category = None;
+                                                this.selected_team = None;
+                                                this.search.update(cx, |s, cx| s.set_value("", w, cx));
+                                                cx.notify();
+                                            })),
+                                    ),
+                                )
+                            }),
+                    )
+                })
+                .child(team_list);
+        }
+        view.child(list).when(matching == 0, |b| {
+            b.child(
+                design::surface(cx)
+                    .child(design::empty(
+                        IconName::Github,
+                        if subscriptions.is_empty() {
+                            "订阅第一个 GitHub 项目"
+                        } else {
+                            "没有匹配的订阅"
+                        },
+                        if subscriptions.is_empty() {
+                            "使用 owner/repository 或仓库链接，选择 Windows 安装包并核对来源。"
+                        } else {
+                            "试试应用名称或仓库地址。"
+                        },
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .justify_center()
+                            .pb_4()
+                            .gap_2()
+                            .when(!query.is_empty(), |r| {
+                                r.child(Button::new("clear-gh").outline().label("清除搜索").on_click(
+                                    cx.listener(|this, _, w, cx| {
+                                        this.search.update(cx, |s, cx| s.set_value("", w, cx))
+                                    }),
+                                ))
+                            })
+                            .when(!all_recommendations.is_empty(), |r| {
+                                r.child(Button::new("browse-gh").outline().label("查看团队推荐").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.team_view = true;
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    ),
+            )
+        })
     }
 }

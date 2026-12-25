@@ -1,4 +1,5 @@
 //! An operations inbox: active work first, actionable failures, history stays secondary.
+use super::TaskFilter;
 use super::{
     ActiveTheme, Arc, Button, ButtonVariants, ClipboardItem, Context, Disableable, DrydockApp, FluentBuilder,
     Icon, IconName, IntoElement, NavTab, ParentElement, Progress, SharedString, Sizable, Styled, StyledExt,
@@ -8,64 +9,72 @@ use crate::design;
 
 impl DrydockApp {
     pub(super) fn render_tasks_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active: Vec<_> = self
-            .snapshot
-            .tasks
-            .iter()
-            .rev()
-            .filter(|task| !task.phase.is_terminal())
-            .collect();
-        let completed = self
-            .snapshot
-            .tasks
-            .iter()
-            .filter(|task| task.phase == TaskPhase::Completed)
-            .count();
-        let failed = self
-            .snapshot
-            .tasks
-            .iter()
-            .filter(|task| matches!(task.phase, TaskPhase::Failed | TaskPhase::Cancelled))
-            .count();
-        let history: Vec<_> = self
-            .snapshot
-            .tasks
-            .iter()
-            .rev()
-            .filter(|task| {
-                task.phase.is_terminal()
-                    && (!self.task_history_issues_only
-                        || matches!(task.phase, TaskPhase::Failed | TaskPhase::Cancelled))
-            })
-            .collect();
-        let mut working = v_flex().w_full().gap_3();
-        for task in &active {
-            working = working.child(self.render_task_row(task, cx));
+        let tasks = &self.snapshot.tasks;
+        let mut running = 0;
+        let mut issues = 0;
+        let mut completed = 0;
+        let mut visible = Vec::new();
+        for task in tasks.iter().rev() {
+            let group = match task.phase {
+                TaskPhase::Failed | TaskPhase::Cancelled => {
+                    issues += 1;
+                    TaskFilter::Issues
+                }
+                TaskPhase::Completed => {
+                    completed += 1;
+                    TaskFilter::Done
+                }
+                _ => {
+                    running += 1;
+                    TaskFilter::Active
+                }
+            };
+            if self.task_filter == TaskFilter::All || self.task_filter == group {
+                visible.push((task, group));
+            }
         }
-        let mut records = v_flex().w_full().gap_3();
-        for task in &history {
-            records = records.child(self.render_task_row(task, cx));
+        // Stable within each group, newest first. Don't put an empty queue before a failure.
+        visible.sort_by_key(|(_, group)| match group {
+            TaskFilter::Active => 0,
+            TaskFilter::Issues => 1,
+            _ => 2,
+        });
+        let mut bar = design::segment(cx).flex_wrap();
+        for (id, label, filter) in [
+            ("tasks-all", format!("全部  {}", tasks.len()), TaskFilter::All),
+            ("tasks-running", format!("进行中  {running}"), TaskFilter::Active),
+            ("tasks-issues", format!("待处理  {issues}"), TaskFilter::Issues),
+            ("tasks-done", format!("已完成  {completed}"), TaskFilter::Done),
+        ] {
+            bar = bar.child(
+                design::segment_button(id, label, self.task_filter == filter, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.task_filter = filter;
+                        cx.notify();
+                    },
+                )),
+            );
         }
-        v_flex()
+        let mut view = v_flex()
             .w_full()
-            .gap_6()
+            .min_w_0()
+            .gap_4()
             .child(
                 h_flex()
-                    .w_full()
                     .justify_between()
-                    .gap_3()
                     .items_center()
+                    .gap_3()
                     .flex_wrap()
                     .child(design::heading(
                         "下载与任务",
-                        "查看进度，处理失败，继续你的工作。",
+                        "保留本次运行的记录。重试前可以重新检查安装位置和组件。",
                         cx,
                     ))
                     .child(
                         Button::new("clear-successes")
                             .outline()
                             .small()
-                            .icon(IconName::Check)
+                            .icon(IconName::Delete)
                             .label("清除已完成")
                             .disabled(completed == 0)
                             .tooltip("仅清除成功记录；失败任务和重试信息会保留")
@@ -77,114 +86,60 @@ impl DrydockApp {
                             })),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .flex_wrap()
-                    .child(design::badge(
-                        format!("{} 项进行中", active.len()),
-                        cx.theme().primary,
-                        cx,
-                    ))
-                    .child(design::badge(
-                        format!("{completed} 项已完成"),
-                        cx.theme().success,
-                        cx,
-                    ))
-                    .child(design::badge(
-                        format!("{failed} 项待处理"),
-                        if failed > 0 {
-                            cx.theme().warning
-                        } else {
-                            cx.theme().muted_foreground
-                        },
-                        cx,
-                    )),
-            )
-            .when(!active.is_empty(), |body| {
-                body.child(
-                    v_flex()
-                        .gap_3()
-                        .child(design::section_label("正在进行", cx))
-                        .child(working),
-                )
-            })
-            .when(self.snapshot.tasks.is_empty(), |body| {
-                body.child(
-                    design::surface(cx)
-                        .child(design::empty(
-                            IconName::Check,
-                            "一切就绪，没有等待中的任务",
-                            "开始安装或更新后，这里会显示下载、校验与安装进度。",
-                            cx,
-                        ))
-                        .child(
-                            h_flex().justify_center().child(
-                                Button::new("tasks-discover")
-                                    .outline()
-                                    .label("浏览应用库")
-                                    .on_click(cx.listener(|this, _, _, cx| this.navigate(NavTab::Store, cx))),
-                            ),
+            .child(h_flex().child(bar));
+        if visible.is_empty() {
+            let empty = tasks.is_empty();
+            let (title, help) = if empty {
+                ("暂时没有任务", "从应用库安装或更新应用后，可以在这里查看进度。")
+            } else {
+                match self.task_filter {
+                    TaskFilter::Issues => ("没有待处理的任务", "失败和取消的任务会集中显示在这里。"),
+                    TaskFilter::Active => ("队列已空", "已经结束的任务可以在全部记录中查看。"),
+                    _ => ("暂无已完成的任务", "任务成功完成后会显示在这里。"),
+                }
+            };
+            view = view.child(
+                design::surface(cx)
+                    .child(design::empty(IconName::Inbox, title, help, cx))
+                    .child(
+                        h_flex().justify_center().pb_4().child(
+                            Button::new("tasks-next")
+                                .outline()
+                                .label(if empty {
+                                    "发现应用"
+                                } else {
+                                    "查看全部记录"
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if empty {
+                                        this.reset_store_filters(w, cx);
+                                        this.navigate(NavTab::Store, cx);
+                                    } else {
+                                        this.task_filter = TaskFilter::All;
+                                        cx.notify();
+                                    }
+                                })),
                         ),
-                )
-            })
-            .when(!self.snapshot.tasks.is_empty(), |body| {
-                body.child(
-                    v_flex()
-                        .gap_4()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    Button::new("history-all")
-                                        .ghost()
-                                        .small()
-                                        .label("全部记录")
-                                        .when(!self.task_history_issues_only, |button| {
-                                            button
-                                                .bg(cx.theme().accent)
-                                                .text_color(cx.theme().accent_foreground)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.task_history_issues_only = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("history-issues")
-                                        .ghost()
-                                        .small()
-                                        .label(format!("需要处理 {failed}"))
-                                        .when(self.task_history_issues_only, |button| {
-                                            button
-                                                .bg(cx.theme().accent)
-                                                .text_color(cx.theme().accent_foreground)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.task_history_issues_only = true;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .when(history.is_empty(), |body| {
-                            body.child(
-                                div()
-                                    .py_6()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("当前视图没有历史任务。"),
-                            )
-                        })
-                        .child(records),
-                )
-            })
-            .child(design::section_label(
-                "任务记录保留于本次运行。失败任务可先检查安装配置，再重试。",
-                cx,
-            ))
+                    ),
+            );
+        }
+        let mut previous = None;
+        for (task, group) in visible {
+            if self.task_filter == TaskFilter::All && previous != Some(group) {
+                view = view.child(design::section_label(
+                    match group {
+                        TaskFilter::Active => "正在进行",
+                        TaskFilter::Issues => "失败与取消",
+                        _ => "已完成",
+                    },
+                    cx,
+                ));
+                previous = Some(group);
+            }
+            view = view.child(self.render_task_row(task, cx));
+        }
+        view
     }
-
     fn render_task_row(&self, task: &TaskInfo, cx: &mut Context<Self>) -> impl IntoElement {
         let terminal = task.phase.is_terminal();
         let failed = matches!(task.phase, TaskPhase::Failed | TaskPhase::Cancelled);
@@ -270,7 +225,7 @@ impl DrydockApp {
                             .rounded_lg()
                             .items_center()
                             .justify_center()
-                            .bg(cx.theme().background)
+                            .bg(design::wash(color, 0.12))
                             .child(Icon::new(icon).small().text_color(color)),
                     )
                     .child(
@@ -328,6 +283,7 @@ impl DrydockApp {
                             Button::new(SharedString::from(format!("copy-task-error-{}", task.id)))
                                 .ghost()
                                 .small()
+                                .icon(IconName::Copy)
                                 .label("复制错误详情")
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))

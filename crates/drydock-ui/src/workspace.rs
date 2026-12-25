@@ -17,33 +17,29 @@ use crate::format::open_folder_in_file_manager;
 
 impl DrydockApp {
     pub(super) fn render_view_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .justify_end()
-            .gap_1()
-            .child(
-                Button::new("view-grid")
+        let mut bar = crate::design::segment(cx);
+        for (id, grid, icon, name) in [
+            ("view-grid", true, IconName::LayoutDashboard, "卡片视图"),
+            ("view-list", false, IconName::Menu, "列表视图"),
+        ] {
+            let selected = self.grid_view == grid;
+            bar = bar.child(
+                Button::new(id)
                     .ghost()
                     .small()
-                    .icon(IconName::LayoutDashboard)
-                    .label("卡片")
-                    .when(self.grid_view, |b| {
-                        b.bg(cx.theme().accent).text_color(cx.theme().accent_foreground)
+                    .icon(icon)
+                    .h(px(30.0))
+                    .w(px(34.0))
+                    .accessibility_label(name)
+                    .tooltip(name)
+                    .aria_selected(selected)
+                    .when(selected, |b| {
+                        b.bg(cx.theme().secondary).text_color(cx.theme().primary)
                     })
-                    .when(!self.grid_view, |b| b.outline())
-                    .on_click(cx.listener(|this, _, _, cx| this.set_grid_view(true, cx))),
-            )
-            .child(
-                Button::new("view-list")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Menu)
-                    .label("列表")
-                    .when(!self.grid_view, |b| {
-                        b.bg(cx.theme().accent).text_color(cx.theme().accent_foreground)
-                    })
-                    .when(self.grid_view, |b| b.outline())
-                    .on_click(cx.listener(|this, _, _, cx| this.set_grid_view(false, cx))),
-            )
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_grid_view(grid, cx))),
+            );
+        }
+        bar
     }
 
     fn set_grid_view(&mut self, grid: bool, cx: &mut Context<Self>) {
@@ -68,6 +64,12 @@ impl DrydockApp {
         self.relocate_dialog = None;
         self.uninstall_dialog = None;
         self.expanded_app_menu = None;
+        if self.active_tab != tab {
+            self.library_filters_open = false;
+        }
+        if tab == NavTab::Tasks {
+            self.task_filter = super::TaskFilter::All;
+        }
         self.active_tab = tab;
         cx.notify();
     }
@@ -112,7 +114,7 @@ impl DrydockApp {
     }
 
     pub(super) fn reset_store_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.library_kind = None;
+        self.store_kind = None;
         self.store_filter = StoreFilter::All;
         self.source_filter = None;
         self.category_filter = None;
@@ -137,9 +139,34 @@ impl DrydockApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.install_dialog.is_some()
+            || self.relocate_dialog.is_some()
+            || self.uninstall_dialog.is_some()
+            || self.expanded_app_menu.is_some()
+        {
+            return;
+        }
         let key = event.keystroke.key.as_str();
-        let control = event.keystroke.modifiers.control && !event.keystroke.modifiers.alt;
+        let modifiers = event.keystroke.modifiers;
+        let control = modifiers.control && !modifiers.alt && !modifiers.shift;
         let handled = match key {
+            "k" if control => {
+                let _ = self.desktop_tx.send(super::DesktopEvent::ToggleQuickLauncher);
+                true
+            }
+            "b" if control && !self.narrow_window => {
+                self.rail_requested = !self.rail_requested;
+                cx.notify();
+                true
+            }
+            "7" if control => {
+                self.navigate(NavTab::Github, cx);
+                true
+            }
+            "8" if control => {
+                self.open_packager(window, cx);
+                true
+            }
             "f5" => {
                 self.trigger_refresh(cx);
                 true
@@ -151,13 +178,12 @@ impl DrydockApp {
                     NavTab::LocalApps => Some(self.sm_search_input.clone()),
                     _ => None,
                 };
-                if self.install_dialog.is_some()
-                    || self.relocate_dialog.is_some()
-                    || self.uninstall_dialog.is_some()
-                {
-                    false
-                } else if let Some(input) = input {
+                if let Some(input) = input {
                     window.focus(&input.read(cx).focus_handle(cx), cx);
+                    true
+                } else if self.active_tab == NavTab::Github {
+                    self.github_view
+                        .update(cx, |view, cx| view.focus_search(window, cx));
                     true
                 } else if self.active_tab == NavTab::UnityProjects {
                     self.unity_projects_view
@@ -181,13 +207,26 @@ impl DrydockApp {
                 true
             }
             "escape"
-                if self.install_dialog.is_some()
-                    || self.relocate_dialog.is_some()
-                    || self.uninstall_dialog.is_some()
-                    || self.expanded_app_menu.is_some() =>
+                if matches!(self.active_tab, NavTab::Installed | NavTab::Store)
+                    && self.library_filters_open =>
             {
-                self.navigate(self.active_tab, cx);
-                window.focus(&self.focus_handle, cx);
+                self.library_filters_open = false;
+                cx.notify();
+                true
+            }
+            "escape" if self.active_tab == NavTab::LocalApps && self.import_open => {
+                self.import_open = false;
+                cx.notify();
+                true
+            }
+            "escape" if self.active_tab == NavTab::Installed && !self.search_query.is_empty() => {
+                self.search_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                true
+            }
+            "escape" if self.active_tab == NavTab::Store && !self.store_search_query.is_empty() => {
+                self.store_search_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 true
             }
             _ => false,

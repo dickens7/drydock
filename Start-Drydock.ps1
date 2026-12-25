@@ -5,7 +5,7 @@ $binary = Join-Path $project 'target\debug\drydock.exe'
 $helper = Join-Path $project 'target\debug\drydock-helper.exe'
 function Show-Notice([string]$Text) {
     Add-Type -AssemblyName System.Windows.Forms
-    [System.Windows.Forms.MessageBox]::Show($Text, 'Drydock / WORKSPACE 05.2', 'OK', 'Information') | Out-Null
+    [System.Windows.Forms.MessageBox]::Show($Text, 'Drydock / WORKSPACE 06', 'OK', 'Information') | Out-Null
 }
 # A prepared development build is applied only after all Drydock processes exit.
 if (Test-Path -LiteralPath (Join-Path $project 'target\pending-update\update.json') -PathType Leaf) {

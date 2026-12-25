@@ -92,15 +92,17 @@ impl DrydockApp {
                 )
             })
             .collect();
+        let shared = std::sync::Arc::new(manifest.modules.clone());
         let mut choices = v_flex()
             .id("unity-module-list")
             .w_full()
-            .max_h(px(list_height))
+            .h(px(list_height))
+            .flex_shrink_0()
             .overflow_y_scroll()
             .gap_1();
         for module in &visible {
             let mid = module.id.clone();
-            let modules = manifest.modules.clone();
+            let modules = std::sync::Arc::clone(&shared);
             let checked = dialog.selected_modules.contains(&module.id);
             let deps = module
                 .depends_on
@@ -116,9 +118,11 @@ impl DrydockApp {
                 .join("、");
             choices = choices.child(
                 v_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .gap_1()
-                    .p_3()
+                    .px_3()
+                    .py_2()
                     .rounded_lg()
                     .bg(if checked {
                         cx.theme().accent
@@ -179,13 +183,14 @@ impl DrydockApp {
             ("unity-android-preset", "Android 组件", ModulePreset::Android),
             ("unity-all-modules", "全部模块", ModulePreset::All),
         ] {
-            let modules = manifest.modules.clone();
+            let modules = std::sync::Arc::clone(&shared);
             let expected = preset_selection(&modules, preset);
             presets = presets.child(
                 Button::new(id)
                     .ghost()
                     .small()
                     .label(label)
+                    .aria_selected(expected == dialog.selected_modules)
                     .when(expected == dialog.selected_modules, |button| {
                         button
                             .bg(cx.theme().accent)
@@ -204,41 +209,31 @@ impl DrydockApp {
         let id = dialog.app_id.clone();
         v_flex()
             .w_full()
-            .gap_4()
+            .min_w_0()
+            .gap_3()
             .child(
                 h_flex()
-                    .gap_3()
                     .items_center()
-                    .justify_between()
+                    .gap_2()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_lg().font_semibold().child(dialog.app_name.clone()))
-                            .child(design::section_label(
-                                format!("版本 {} · 按需选择平台组件", manifest.version),
-                                cx,
-                            )),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_lg()
+                            .font_semibold()
+                            .child(dialog.app_name.clone()),
                     )
-                    .child(design::badge("安装配置", cx.theme().primary, cx)),
-            )
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_3()
-                    .rounded_lg()
-                    .bg(cx.theme().secondary)
-                    .items_center()
-                    .child(Icon::new(IconName::Check).small().text_color(cx.theme().primary))
-                    .child(div().flex_1().text_sm().child("Unity Editor · 必装"))
-                    .child(design::section_label(
-                        format_bytes(manifest.base.artifact.size),
+                    .child(design::section_label(format!("版本 {}", manifest.version), cx))
+                    .child(design::badge(
+                        format!("编辑器必装   {}", format_bytes(manifest.base.artifact.size)),
+                        cx.theme().primary,
                         cx,
                     )),
             )
             .child(
                 v_flex()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         h_flex()
                             .gap_2()
@@ -246,10 +241,7 @@ impl DrydockApp {
                             .items_center()
                             .justify_between()
                             .child(design::section_label(
-                                format!(
-                                    "可选模块 · {count} / {} 已选 · 列表可滚动",
-                                    manifest.modules.len()
-                                ),
+                                format!("可选模块   {count} / {} 已选", manifest.modules.len()),
                                 cx,
                             ))
                             .child(presets),
@@ -270,6 +262,7 @@ impl DrydockApp {
                                     .ghost()
                                     .small()
                                     .label("只看已选")
+                                    .aria_selected(dialog.module_only_selected)
                                     .when(dialog.module_only_selected, |button| button.bg(cx.theme().accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(dialog) = &mut this.install_dialog {
@@ -282,41 +275,38 @@ impl DrydockApp {
                     .child(choices),
             )
             .child(
-                v_flex()
+                h_flex()
+                    .w_full()
+                    .items_center()
                     .gap_2()
                     .child(design::section_label("安装目录", cx))
-                    .when(manifest.allow_custom_dir, |body| {
-                        body.child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&dialog.target_dir_input)),
-                                )
-                                .child(
-                                    Button::new("unity-install-location")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::FolderOpen)
-                                        .label("更改")
-                                        .on_click(cx.listener(move |_, _, window, cx| {
-                                            Self::browse_folder_into(
-                                                input.clone(),
-                                                "选择 Unity 安装目录",
-                                                Some(id.clone()),
-                                                false,
-                                                window,
-                                                cx,
-                                            )
-                                        })),
-                                ),
+                    .when(manifest.allow_custom_dir, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&dialog.target_dir_input)),
+                        )
+                        .child(
+                            Button::new("unity-install-location")
+                                .outline()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .label("更改")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    Self::browse_folder_into(
+                                        input.clone(),
+                                        "选择 Unity 安装目录",
+                                        Some(id.clone()),
+                                        false,
+                                        window,
+                                        cx,
+                                    )
+                                })),
                         )
                     })
-                    .when(!manifest.allow_custom_dir, |body| {
-                        body.child(div().text_sm().child(dialog.default_dir.clone()))
+                    .when(!manifest.allow_custom_dir, |row| {
+                        row.child(div().flex_1().text_sm().child(dialog.default_dir.clone()))
                     }),
             )
             .child(
@@ -324,9 +314,9 @@ impl DrydockApp {
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(if dialog.is_upgrade {
-                        "本次只处理所选组件。取消勾选不会卸载已安装的模块。"
+                        "取消勾选会跳过安装，已安装的模块会保留。"
                     } else {
-                        "未选择的模块不会下载或安装；依赖组件会自动补选。"
+                        "选择平台后将自动勾选依赖组件。可搜索名称，或只查看已选模块。"
                     }),
             )
             .when_some(resolved.err(), |body, error| {
@@ -371,7 +361,11 @@ impl DrydockApp {
                         Button::new("unity-confirm-install")
                             .primary()
                             .icon(IconName::ArrowDown)
-                            .label("开始安装")
+                            .label(if dialog.is_upgrade {
+                                "确认更新组件"
+                            } else {
+                                "开始安装"
+                            })
                             .disabled(invalid || self.app_is_busy(&dialog.app_id))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_install(cx);

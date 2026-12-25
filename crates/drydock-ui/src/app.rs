@@ -1,7 +1,11 @@
 #[path = "library_view.rs"]
 mod library_view;
+#[path = "local_view.rs"]
+mod local_view;
 #[path = "operation_dialog.rs"]
 mod operation_dialog;
+#[path = "preferences.rs"]
+mod preferences;
 #[path = "shell_view.rs"]
 mod shell_view;
 #[path = "task_view.rs"]
@@ -52,6 +56,20 @@ use crate::github_view::GithubView;
 use crate::packager_view::PackagerView;
 use crate::quick_launcher::QuickLauncherCallback;
 use crate::unity_projects_view::UnityProjectsView;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalTab {
+    All,
+    Custom,
+    StartMenu,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskFilter {
+    All,
+    Active,
+    Issues,
+    Done,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
@@ -112,6 +130,7 @@ struct PendingInstallDialog {
 }
 
 struct PendingRelocateDialog {
+    _path_subscription: Subscription,
     app_id: String,
     app_name: String,
     current_dir: String,
@@ -143,15 +162,25 @@ pub struct DrydockApp {
     active_tab: NavTab,
     focus_handle: FocusHandle,
     operation_generation: u64,
+    brand_icon: Arc<gpui_kit::Image>,
     compact_navigation: bool,
-    rendered_workspace: Option<(NavTab, bool, bool, bool)>,
+    narrow_window: bool,
+    rail_requested: bool,
+    store_kind: Option<AppKind>,
+    rendered_workspace: Option<NavTab>,
+    import_open: bool,
+    importing: bool,
+    adding_source: bool,
+    scanning_menu: bool,
+    sm_limit: usize,
+    local_tab: LocalTab,
     refreshing: bool,
     grid_view: bool,
     library_kind: Option<AppKind>,
     library_filters_open: bool,
     grid_columns: u16,
     pending_apps: HashSet<String>,
-    task_history_issues_only: bool,
+    task_filter: TaskFilter,
     installed_filter: InstalledFilter,
     installed_sort: InstalledSort,
     store_search_input: Entity<InputState>,
@@ -208,14 +237,11 @@ impl DrydockApp {
         let snapshot = engine.snapshot();
         apply_theme_preference(snapshot.config.ui.theme, window, cx);
 
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("支持中文、拼音全拼或首字母搜索应用（如 wx / unity）...")
-        });
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用名称、拼音或首字母"));
         let store_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索仓库应用、分类或拼音…"));
-        let sm_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索已扫描的开始菜单应用（支持拼音、首字母）...")
-        });
+        let sm_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索本机应用、路径或分类"));
         let default_root_str = snapshot.config.paths.default_install_root.clone();
         let install_root_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -228,12 +254,8 @@ impl DrydockApp {
                 .placeholder("例如 Alt+Space / Alt+Q / Ctrl+Shift+Space")
                 .default_value(hotkey_str)
         });
-        let new_source_name =
-            cx.new(|cx| InputState::new(window, cx).placeholder("源名称，例如 公司内网 NAS"));
-        let new_source_url = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 \\\\10.0.0.10\\drydock-repo、https://... 或 F:\\drydock-repo")
-        });
+        let new_source_name = cx.new(|cx| InputState::new(window, cx).placeholder("仓库名称"));
+        let new_source_url = cx.new(|cx| InputState::new(window, cx).placeholder("共享路径、网址或本地目录"));
 
         let custom_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("应用名称（支持拼音搜索）"));
@@ -245,13 +267,21 @@ impl DrydockApp {
                 .default_value("本地工具".to_owned())
         });
 
-        let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _, cx| {
+        let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, w, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.review_result(true, w, cx);
+                return;
+            }
             if matches!(ev, InputEvent::Change) {
                 this.search_query = state.read(cx).value().to_string();
                 cx.notify();
             }
         });
-        let store_search_sub = cx.subscribe_in(&store_search_input, window, |this, state, ev, _, cx| {
+        let store_search_sub = cx.subscribe_in(&store_search_input, window, |this, state, ev, w, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.review_result(false, w, cx);
+                return;
+            }
             if matches!(ev, InputEvent::Change) {
                 this.store_search_query = state.read(cx).value().to_string();
                 cx.notify();
@@ -260,6 +290,7 @@ impl DrydockApp {
         let sm_search_sub = cx.subscribe_in(&sm_search_input, window, |this, state, ev, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.sm_search_query = state.read(cx).value().to_string();
+                this.sm_limit = 60;
                 cx.notify();
             }
         });
@@ -361,11 +392,21 @@ impl DrydockApp {
             active_tab: initial_tab,
             focus_handle,
             operation_generation: 0,
+            brand_icon: crate::format::load_brand_icon(),
             compact_navigation: false,
+            narrow_window: false,
+            rail_requested: false,
+            store_kind: None,
+            import_open: false,
+            importing: false,
+            adding_source: false,
+            scanning_menu: false,
+            sm_limit: 60,
+            local_tab: LocalTab::All,
             rendered_workspace: None,
             refreshing: true,
             pending_apps: HashSet::new(),
-            task_history_issues_only: false,
+            task_filter: TaskFilter::All,
             installed_filter: InstalledFilter::All,
             installed_sort: InstalledSort::Recent,
             store_search_input,
@@ -565,7 +606,13 @@ impl DrydockApp {
         self.install_dialog = None;
         self.uninstall_dialog = None;
         self.expanded_app_menu = None;
+        let path_subscription = cx.subscribe(&target_dir_input, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         self.relocate_dialog = Some(PendingRelocateDialog {
+            _path_subscription: path_subscription,
             app_id,
             app_name,
             current_dir,
@@ -719,11 +766,12 @@ impl DrydockApp {
         self.desktop.update_hotkey(hotkey.clone());
         let eng = Arc::clone(&self.engine);
         self.tokio.spawn(async move {
-            if let Err(e) = eng.update_ui_config(ui).await {
-                eng.set_notice(Some(format!("保存快捷键失败: {e}"))).await;
-            }
+            let msg = match eng.update_ui_config(ui).await {
+                Ok(_) => format!("已保存快捷键 {hotkey}"),
+                Err(err) => format!("保存快捷键失败，{err}"),
+            };
+            eng.set_notice(Some(msg)).await;
         });
-        self.status_toast = Some(format!("已更新快速启动快捷键为: {hotkey}"));
         cx.notify();
     }
 
@@ -744,11 +792,12 @@ impl DrydockApp {
         };
         let eng = Arc::clone(&self.engine);
         self.tokio.spawn(async move {
-            if let Err(e) = eng.update_config(cfg).await {
-                eng.set_notice(Some(format!("保存设置失败: {e}"))).await;
-            }
+            let msg = match eng.update_config(cfg).await {
+                Ok(_) => "已保存默认安装目录".into(),
+                Err(err) => format!("保存安装目录失败，{err}"),
+            };
+            eng.set_notice(Some(msg)).await;
         });
-        self.status_toast = Some("已保存默认安装根目录配置".into());
         cx.notify();
     }
 
@@ -780,20 +829,31 @@ impl DrydockApp {
             priority,
             enabled: true,
         };
-        self.new_source_name
-            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        self.new_source_url
-            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-
+        if self.adding_source {
+            return;
+        }
+        self.adding_source = true;
         let eng = Arc::clone(&self.engine);
-        self.tokio.spawn(async move {
-            if let Err(e) = eng.add_or_update_source(source).await {
-                eng.set_notice(Some(format!("添加源失败: {e}"))).await;
-                return;
-            }
-            let _ = eng.refresh_catalog().await;
-        });
-        self.status_toast = Some("已添加分发源并开始探测...".into());
+        let job = self
+            .tokio
+            .spawn(async move { eng.add_or_update_source(source).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |app, w, cx| {
+                app.adding_source = false;
+                match result {
+                    Ok(Ok(_)) => {
+                        app.new_source_name.update(cx, |s, cx| s.set_value("", w, cx));
+                        app.new_source_url.update(cx, |s, cx| s.set_value("", w, cx));
+                        app.trigger_refresh(cx);
+                    }
+                    Ok(Err(err)) => app.status_toast = Some(format!("添加仓库失败，{err}")),
+                    Err(err) => app.status_toast = Some(format!("添加仓库中断，{err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -821,20 +881,37 @@ impl DrydockApp {
             },
             tags: Vec::new(),
         };
-        self.custom_name_input
-            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        self.custom_exe_input
-            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        self.custom_args_input
-            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-
+        if self.importing {
+            return;
+        }
+        self.importing = true;
         let eng = Arc::clone(&self.engine);
-        self.tokio.spawn(async move {
-            if let Err(e) = eng.add_custom_app(app).await {
-                eng.set_notice(Some(format!("添加本机应用失败: {e}"))).await;
-            }
-        });
-        self.status_toast = Some(format!("已将「{name}」加入快速启动器"));
+        let job = self.tokio.spawn(async move { eng.add_custom_app(app).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            let _ = this.update_in(cx, |app, w, cx| {
+                app.importing = false;
+                match result {
+                    Ok(Ok(_)) => {
+                        for input in [
+                            &app.custom_name_input,
+                            &app.custom_exe_input,
+                            &app.custom_args_input,
+                            &app.sm_search_input,
+                        ] {
+                            input.update(cx, |s, cx| s.set_value("", w, cx));
+                        }
+                        app.import_open = false;
+                        app.local_tab = LocalTab::Custom;
+                        app.status_toast = Some(format!("已将「{name}」加入快速启动"));
+                    }
+                    Ok(Err(err)) => app.status_toast = Some(format!("添加失败，{err}")),
+                    Err(err) => app.status_toast = Some(format!("添加中断，{err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1000,18 +1077,40 @@ impl DrydockApp {
         let input = dialog.target_dir_input.clone();
         let id = dialog.app_id.clone();
         let default = dialog.default_dir.clone();
+        let current = self.snapshot.state.installed.get(&dialog.app_id);
+        let target_version = dialog.reviewed_manifest.latest_version();
+        let version = match current {
+            Some(item) if item.version != target_version => {
+                format!("v{}  →  v{target_version}", item.version)
+            }
+            Some(_) => format!("重新安装   v{target_version}"),
+            None => format!("版本   {target_version}"),
+        };
+        let source = self
+            .snapshot
+            .catalog_apps
+            .iter()
+            .find(|entry| entry.summary.id == dialog.app_id)
+            .map(|entry| entry.source_name.clone());
         v_flex()
             .w_full()
             .gap_5()
-            .child(crate::design::heading(
-                dialog.app_name.clone(),
-                if dialog.is_upgrade {
-                    "检查版本和位置，确认后开始更新。"
-                } else {
-                    "选择安装位置，准备就绪后开始。"
-                },
-                cx,
-            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xl()
+                            .font_bold()
+                            .child(dialog.app_name.clone()),
+                    )
+                    .when_some(source, |row, name| {
+                        row.child(crate::design::section_label(name, cx))
+                    }),
+            )
             .child(
                 h_flex()
                     .gap_3()
@@ -1021,13 +1120,7 @@ impl DrydockApp {
                         cx.theme().primary,
                         cx,
                     ))
-                    .when_some(manifest, |row, manifest| {
-                        row.child(crate::design::badge(
-                            format!("版本 {}", manifest.latest_version()),
-                            cx.theme().muted_foreground,
-                            cx,
-                        ))
-                    }),
+                    .child(crate::design::badge(version, cx.theme().accent_foreground, cx)),
             )
             .when_some(github_review, |body, text| {
                 let copied = text.clone();
@@ -1112,9 +1205,9 @@ impl DrydockApp {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(if installer {
-                        "此应用使用系统安装器，位置由安装器决定；可能需要管理员授权。"
+                        "安装位置由系统安装器决定，可能需要管理员授权。"
                     } else {
-                        "安装在独立目录中进行。进度和错误详情可在「下载与任务」查看。"
+                        "使用独立的应用目录，确认后可在「下载与任务」中查看进度。"
                     }),
             )
             .child(
@@ -1138,7 +1231,9 @@ impl DrydockApp {
                         Button::new("confirm-install-dlg")
                             .primary()
                             .icon(IconName::ArrowDown)
-                            .label(if dialog.is_upgrade {
+                            .label(if current.is_some_and(|item| item.version == target_version) {
+                                "确认重新安装"
+                            } else if dialog.is_upgrade {
                                 "确认更新"
                             } else {
                                 "开始安装"
@@ -1163,13 +1258,15 @@ impl DrydockApp {
             .map(|name| name.to_owned())
             .unwrap_or_else(|| dlg.app_id.clone().into());
         let destination_hint = sanitize_user_path(&dlg.target_dir_input.read(cx).value());
+        let unchanged =
+            destination_hint.is_empty() || destination_hint.eq_ignore_ascii_case(&dlg.current_dir);
         v_flex()
             .w_full()
             .p_4()
             .gap_3()
             .rounded_xl()
             .border_1()
-            .border_color(cx.theme().success)
+            .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
             .child(
                 div()
@@ -1295,1196 +1392,80 @@ impl DrydockApp {
                             .primary()
                             .small()
                             .icon(IconName::Replace)
-                            .label("开始迁移")
+                            .label("开始迁移").disabled(unchanged||self.app_is_busy(&dlg.app_id)).tooltip("请先选择不同的目标目录")
                             .on_click(cx.listener(|this, _, window, cx| { this.confirm_relocate(cx); if this.relocate_dialog.is_none() { window.close_dialog(cx); } })),
                     ),
             )
     }
 
-    fn render_local_apps_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pinned_set: HashSet<&str> = self
-            .snapshot
-            .config
-            .pinned_quick_keys
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let hidden_set: HashSet<&str> = self
-            .snapshot
-            .config
-            .hidden_start_menu_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        // 1. Custom local apps
-        let mut custom_list = v_flex().w_full().gap_2();
-        if self.snapshot.config.custom_apps.is_empty() {
-            custom_list = custom_list.child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("尚未手动登记本机绿色应用。添加后可直接在 Alt+Space 中用拼音秒搜启动。"),
-            );
+    fn confirm_disconnect(
+        &self,
+        id: String,
+        name: String,
+        source: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = Arc::clone(&self.engine);
+        let handle = self.tokio.clone();
+        let (title, detail, action) = if source {
+            (
+                "移除仓库",
+                format!("移除「{name}」后，将停止从这里获取应用与更新。已安装的应用和仓库文件会保留。"),
+                "移除仓库",
+            )
         } else {
-            for app in &self.snapshot.config.custom_apps {
-                let launch_id = app.id.clone();
-                let remove_id = app.id.clone();
-                let pin_key = format!("custom:{}", app.id);
-                let is_pinned = pinned_set.contains(pin_key.as_str());
-                let exe_path_buf = PathBuf::from(&app.exe_path);
-                let open_dir = exe_path_buf.parent().map(std::path::Path::to_path_buf);
-                let custom_icon = self.icon_cache.get(&exe_path_buf, &self.snapshot.file_icons);
-                custom_list = custom_list.child(
+            (
+                "移除本机应用",
+                format!("从快速启动和本机列表中移除「{name}」？磁盘上的程序和文件会保留。"),
+                "移除入口",
+            )
+        };
+        window.open_dialog(cx, move |dialog, _, _| {
+            let id = id.clone();
+            let eng = Arc::clone(&engine);
+            let handle = handle.clone();
+            dialog
+                .title(title)
+                .overlay_closable(false)
+                .on_ok(|_, _, _| false)
+                .child(div().text_sm().child(detail.clone()))
+                .child(
                     h_flex()
-                        .w_full()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
+                        .gap_2()
+                        .justify_end()
                         .child(
-                            h_flex()
-                                .flex_1()
-                                .gap_3()
-                                .items_center()
-                                .overflow_hidden()
-                                .child(
-                                    h_flex()
-                                        .size(px(34.0))
-                                        .flex_shrink_0()
-                                        .rounded_lg()
-                                        .bg(cx.theme().secondary)
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .items_center()
-                                        .justify_center()
-                                        .map(|tile| match custom_icon {
-                                            Some(icon_img) => {
-                                                tile.child(img(icon_img).size(px(22.0)).rounded_sm())
+                            Button::new("keep-link")
+                                .outline()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(Button::new("remove-link").danger().label(action).on_click(
+                            move |_, w, cx| {
+                                let eng = Arc::clone(&eng);
+                                let id = id.clone();
+                                handle.spawn(async move {
+                                    let result = if source {
+                                        eng.remove_source(&id).await.map(|_| ())
+                                    } else {
+                                        eng.remove_custom_app(&id).await.map(|_| ())
+                                    };
+                                    match result {
+                                        Err(err) => eng.set_notice(Some(format!("移除失败，{err}"))).await,
+                                        Ok(()) if source => {
+                                            if let Err(err) = eng.refresh_catalog().await {
+                                                eng.set_notice(Some(format!("已移除仓库，刷新失败，{err}")))
+                                                    .await;
                                             }
-                                            None => tile.child(Icon::new(IconName::SquareTerminal).small()),
-                                        }),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .gap(px(2.0))
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    div().text_sm().font_semibold().child(app.name.clone()),
-                                                )
-                                                .child(Tag::secondary().xsmall().child(app.category.clone()))
-                                                .when(is_pinned, |el| {
-                                                    el.child(Tag::warning().xsmall().outline().child("置顶"))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .truncate()
-                                                .child(app.exe_path.clone()),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    Button::new(SharedString::from(format!("run-custom-{}", app.id)))
-                                        .primary()
-                                        .xsmall()
-                                        .icon(IconName::Play)
-                                        .label("启动")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
-                                            let id = launch_id.clone();
-                                            this.tokio.spawn(async move {
-                                                if let Err(e) = eng.launch_custom_app(&id).await {
-                                                    eng.set_notice(Some(format!("启动失败: {e}"))).await;
-                                                }
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("pin-custom-{}", app.id)))
-                                        .outline()
-                                        .xsmall()
-                                        .label(if is_pinned { "取消置顶" } else { "置顶" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
-                                            let k = pin_key.clone();
-                                            this.tokio.spawn(async move {
-                                                let _ = eng.toggle_pin_quick_key(&k).await;
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                                .when_some(open_dir, |el, dir| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!("dir-custom-{}", app.id)))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::FolderOpen)
-                                            .on_click(cx.listener(move |_, _, _, _| {
-                                                open_folder_in_file_manager(&dir);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!("rm-custom-{}", app.id)))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Delete)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
-                                            let id = remove_id.clone();
-                                            this.tokio.spawn(async move {
-                                                let _ = eng.remove_custom_app(&id).await;
-                                            });
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
-            }
-        }
-
-        // 2. Scanned Start Menu apps viewer & manager
-        let sm_query = self.sm_search_query.trim();
-        let total_sm = self.snapshot.start_menu_apps.len();
-        let hidden_count = self
-            .snapshot
-            .start_menu_apps
-            .iter()
-            .filter(|a| hidden_set.contains(a.id.as_str()))
-            .count();
-
-        let filtered_sm: Vec<_> = self
-            .snapshot
-            .start_menu_apps
-            .iter()
-            .filter(|a| self.sm_show_hidden || !hidden_set.contains(a.id.as_str()))
-            .filter(|a| matches_pinyin_query(sm_query, &a.name, &[&a.folder_category]))
-            .collect();
-
-        let mut sm_rows = v_flex().w_full().gap_2();
-        if filtered_sm.is_empty() {
-            sm_rows = sm_rows.child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if total_sm == 0 {
-                        "当前没有扫描到 Windows 开始菜单应用（可在右上角点击「重新扫描」）。"
-                    } else {
-                        "没有匹配的开始菜单应用。"
-                    }),
-            );
-        } else {
-            for sm in filtered_sm.iter().take(60) {
-                let is_hidden = hidden_set.contains(sm.id.as_str());
-                let is_pinned = pinned_set.contains(sm.id.as_str());
-                let sm_launch_id = sm.id.clone();
-                let sm_pin_id = sm.id.clone();
-                let sm_hide_id = sm.id.clone();
-                let sm_dir = sm.shortcut_path.parent().map(std::path::Path::to_path_buf);
-                let sm_icon = self.icon_cache.get(&sm.shortcut_path, &self.snapshot.file_icons);
-
-                sm_rows = sm_rows.child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .gap_3()
-                                .items_center()
-                                .overflow_hidden()
-                                .child(
-                                    h_flex()
-                                        .size(px(34.0))
-                                        .flex_shrink_0()
-                                        .rounded_lg()
-                                        .bg(cx.theme().secondary)
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .items_center()
-                                        .justify_center()
-                                        .map(|tile| match sm_icon {
-                                            Some(icon_img) => {
-                                                tile.child(img(icon_img).size(px(22.0)).rounded_sm())
-                                            }
-                                            None => tile.child(Icon::new(IconName::Folder).small()),
-                                        }),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .gap(px(2.0))
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(div().text_sm().font_semibold().child(sm.name.clone()))
-                                                .child(
-                                                    Tag::secondary()
-                                                        .xsmall()
-                                                        .child(sm.folder_category.clone()),
-                                                )
-                                                .when(is_pinned, |el| {
-                                                    el.child(Tag::warning().xsmall().outline().child("置顶"))
-                                                })
-                                                .when(is_hidden, |el| {
-                                                    el.child(Tag::danger().xsmall().outline().child("已屏蔽"))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .truncate()
-                                                .child(sm.shortcut_path.display().to_string()),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .child(
-                                    Button::new(SharedString::from(format!("sm-run-{}", sm.id)))
-                                        .primary()
-                                        .xsmall()
-                                        .icon(IconName::Play)
-                                        .label("启动")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
-                                            let id = sm_launch_id.clone();
-                                            this.tokio.spawn(async move {
-                                                if let Err(e) = eng.launch_start_menu_app(&id).await {
-                                                    eng.set_notice(Some(format!("启动失败: {e}"))).await;
-                                                }
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("sm-pin-{}", sm.id)))
-                                        .outline()
-                                        .xsmall()
-                                        .label(if is_pinned { "取消置顶" } else { "置顶" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
-                                            let id = sm_pin_id.clone();
-                                            this.tokio.spawn(async move {
-                                                let _ = eng.toggle_pin_quick_key(&id).await;
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                                .when_some(sm_dir, |el, dir| {
-                                    el.child(
-                                        Button::new(SharedString::from(format!("sm-dir-{}", sm.id)))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::FolderOpen)
-                                            .on_click(cx.listener(move |_, _, _, _| {
-                                                open_folder_in_file_manager(&dir);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!("sm-hide-{}", sm.id)))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(if is_hidden {
-                                            IconName::Eye
-                                        } else {
-                                            IconName::EyeOff
-                                        })
-                                        .label(if is_hidden { "恢复" } else { "屏蔽" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
-                                            let id = sm_hide_id.clone();
-                                            this.tokio.spawn(async move {
-                                                let _ = eng.toggle_hide_start_menu_app(&id).await;
-                                            });
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
-            }
-            if filtered_sm.len() > 60 {
-                sm_rows = sm_rows.child(div().text_xs().text_color(cx.theme().muted_foreground).child(
-                    format!(
-                        "当前展示前 60 / {} 项，输入关键词或拼音缩写可精准定位。",
-                        filtered_sm.len()
-                    ),
-                ));
-            }
-        }
-
-        v_flex()
-            .w_full()
-            .gap_5()
-            .child(crate::design::heading(
-                "本机应用",
-                "已有的工具，无需重新安装。",
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(crate::design::badge(
-                        format!("{} 个自定义应用", self.snapshot.config.custom_apps.len()),
-                        cx.theme().primary,
-                        cx,
-                    ))
-                    .child(crate::design::badge(
-                        format!("{total_sm} 个开始菜单项目"),
-                        cx.theme().muted_foreground,
-                        cx,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .flex_wrap()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(340.0))
-                            .p_4()
-                            .gap_3()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().secondary)
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .size(px(38.0))
-                                            .rounded_lg()
-                                            .bg(cx.theme().background)
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Icon::new(IconName::FolderOpen)
-                                                    .text_color(cx.theme().primary),
-                                            ),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .gap(px(2.0))
-                                            .child(div().text_base().font_semibold().child("导入本机应用"))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child("登记绿色软件或便携工具，之后可一键启动。"),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(200.0))
-                                            .child(Input::new(&self.custom_exe_input)),
-                                    )
-                                    .child(
-                                        Button::new("browse-custom-exe")
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::FolderOpen)
-                                            .label("选择启动文件")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.browse_custom_exe(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(150.0))
-                                            .child(Input::new(&self.custom_name_input)),
-                                    )
-                                    .child(div().w(px(136.0)).child(Input::new(&self.custom_category_input)))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(180.0))
-                                            .child(Input::new(&self.custom_args_input)),
-                                    )
-                                    .child(
-                                        Button::new("add-custom-app")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Plus)
-                                            .label("导入")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_custom_local_app(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(custom_list),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(340.0))
-                            .p_4()
-                            .gap_3()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().secondary)
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .justify_between()
-                                    .flex_wrap()
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w(px(190.0))
-                                            .gap_3()
-                                            .items_center()
-                                            .child(
-                                                h_flex()
-                                                    .size(px(38.0))
-                                                    .rounded_lg()
-                                                    .bg(cx.theme().background)
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        Icon::new(IconName::Inbox)
-                                                            .text_color(cx.theme().primary),
-                                                    ),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .text_base()
-                                                            .font_semibold()
-                                                            .child("开始菜单扫描"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child(format!(
-                                                                "{total_sm} 项 · {hidden_count} 项已屏蔽"
-                                                            )),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .flex_wrap()
-                                            .child(
-                                                Button::new("sm-toggle-hidden")
-                                                    .outline()
-                                                    .small()
-                                                    .icon(if self.sm_show_hidden {
-                                                        IconName::EyeOff
-                                                    } else {
-                                                        IconName::Eye
-                                                    })
-                                                    .label(if self.sm_show_hidden {
-                                                        "隐藏已屏蔽项".to_owned()
-                                                    } else {
-                                                        format!("已屏蔽 ({hidden_count})")
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.sm_show_hidden = !this.sm_show_hidden;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("rescan-start-menu")
-                                                    .outline()
-                                                    .small()
-                                                    .icon(IconName::RefreshCw)
-                                                    .label("重新扫描")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        let eng = Arc::clone(&this.engine);
-                                                        this.tokio.spawn(async move {
-                                                            eng.refresh_start_menu_index().await;
-                                                        });
-                                                        this.status_toast =
-                                                            Some("已重新扫描 Windows 开始菜单应用".into());
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Input::new(&self.sm_search_input)
-                                    .prefix(Icon::new(IconName::Search).small())
-                                    .cleanable(true),
-                            )
-                            .child(sm_rows),
-                    ),
-            )
-    }
-
-    fn render_settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let layout = self.engine.layout();
-        let mode_desc = match &layout.mode {
-            RunMode::Portable { root } => format!("便携模式 — 根目录：{}", root.display()),
-            RunMode::Standard => format!("标准模式 — 数据目录：{}", layout.data_dir().display()),
-        };
-        let resolved_install_root = layout
-            .default_install_root(&self.snapshot.config)
-            .display()
-            .to_string();
-
-        let current_conc = self.snapshot.config.downloads.max_concurrent;
-        let mut concurrency_row = h_flex().gap_2();
-        for n in 1..=4 {
-            let mut b = Button::new(SharedString::from(format!("conc-{n}")))
-                .xsmall()
-                .label(format!("{n} 线程"))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_download_concurrency(n, cx)));
-            b = if n == current_conc {
-                b.primary()
-            } else {
-                b.outline()
-            };
-            concurrency_row = concurrency_row.child(b);
-        }
-
-        let mut source_rows = v_flex().w_full().gap_2();
-        if self.snapshot.sources.is_empty() {
-            source_rows = source_rows.child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("尚未配置任何分发源，请在下方添加 SMB 内网共享、HTTP 服务或本地目录。"),
-            );
-        } else {
-            for src in &self.snapshot.sources {
-                let sid = src.config.id.clone();
-                let sid_rm = sid.clone();
-                let sid_toggle = sid.clone();
-                let is_builtin = sid == drydock_manifest::BUILTIN_REPOSITORY_ID;
-                let needs_login =
-                    src.config.enabled && matches!(src.health, SourceHealth::AuthRequired { .. });
-                let has_conflict =
-                    src.config.enabled && matches!(src.health, SourceHealth::CredentialConflict { .. });
-                let health_tag = match &src.health {
-                    SourceHealth::Connected => Tag::success().xsmall().child("已连接"),
-                    SourceHealth::AuthRequired { .. } => Tag::warning().xsmall().child("待登录"),
-                    SourceHealth::CredentialConflict { .. } => Tag::danger().xsmall().child("凭据冲突"),
-                    SourceHealth::Unreachable { .. } => Tag::danger()
-                        .xsmall()
-                        .outline()
-                        .child(source_health_label(&src.health)),
-                    _ => Tag::secondary().xsmall().child(source_health_label(&src.health)),
-                };
-
-                source_rows = source_rows.child(
-                    h_flex()
-                        .w_full()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .flex_wrap()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .overflow_hidden()
-                                .gap(px(2.0))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .flex_wrap()
-                                        .child(div().text_sm().font_semibold().child(src.config.name.clone()))
-                                        .child(
-                                            Tag::secondary()
-                                                .xsmall()
-                                                .outline()
-                                                .child(source_kind_label(src.config.kind)),
-                                        )
-                                        .child(health_tag),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(src.config.url.clone()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .when(is_builtin, |row| {
-                                    row.child(Tag::info().xsmall().outline().child("内置"))
-                                })
-                                .child(
-                                    Switch::new(SharedString::from(format!("enable-src-{sid_toggle}")))
-                                        .accessibility_label(format!("启用分发源 {}", src.config.name))
-                                        .checked(src.config.enabled)
-                                        .on_change(cx.listener(move |this, enabled, _, cx| {
-                                            let engine = Arc::clone(&this.engine);
-                                            let source_id = sid_toggle.clone();
-                                            let enabled = *enabled;
-                                            this.tokio.spawn(async move {
-                                                if let Err(error) =
-                                                    engine.set_source_enabled(&source_id, enabled).await
-                                                {
-                                                    engine
-                                                        .set_notice(Some(format!(
-                                                            "更新分发源状态失败：{error}"
-                                                        )))
-                                                        .await;
-                                                }
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(needs_login, |el| {
-                                    let sid_l = sid.clone();
-                                    el.child(
-                                        Button::new(SharedString::from(format!("set-login-{sid_l}")))
-                                            .primary()
-                                            .xsmall()
-                                            .label("登录")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.trigger_smb_login(sid_l.clone(), false, cx);
-                                            })),
-                                    )
-                                })
-                                .when(has_conflict, |el| {
-                                    let sid_c = sid.clone();
-                                    el.child(
-                                        Button::new(SharedString::from(format!("set-fix-{sid_c}")))
-                                            .danger()
-                                            .xsmall()
-                                            .label("清冲突重连")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.trigger_smb_login(sid_c.clone(), true, cx);
-                                            })),
-                                    )
-                                })
-                                .when(!is_builtin, |row| {
-                                    row.child(
-                                        Button::new(SharedString::from(format!("rm-src-{sid_rm}")))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Delete)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let eng = Arc::clone(&this.engine);
-                                                let id = sid_rm.clone();
-                                                this.tokio.spawn(async move {
-                                                    let _ = eng.remove_source(&id).await;
-                                                    let _ = eng.refresh_catalog().await;
-                                                });
-                                                cx.notify();
-                                            })),
-                                    )
-                                }),
-                        ),
-                );
-            }
-        }
-
-        let kind_btn = |id: &'static str, icon: IconName, label: &'static str, kind: SourceKind| {
-            let mut b = Button::new(id)
-                .small()
-                .icon(icon)
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.new_source_kind = kind;
-                    cx.notify();
-                }));
-            b = if self.new_source_kind == kind {
-                b.primary()
-            } else {
-                b.outline()
-            };
-            b
-        };
-
-        let root_browse = self.install_root_input.clone();
-        let src_url_browse = self.new_source_url.clone();
-        let ui_cfg = &self.snapshot.config.ui;
-        let is_dark = ui_cfg.theme == ThemePreference::Dark;
-
-        let current_section = self.settings_section;
-        let section_button = |id: &'static str, label: &'static str, section: SettingsSection| {
-            let mut button =
-                Button::new(id)
-                    .small()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.settings_section = section;
-                        cx.notify();
-                    }));
-            button = if current_section == section {
-                button.primary()
-            } else {
-                button.outline()
-            };
-            button
-        };
-
-        let sources_card = v_flex()
-            .w_full()
-            .p_4()
-            .gap_3()
-            .rounded_xl()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .child(div().text_base().font_semibold().child("仓库连接"))
-            .child(source_rows)
-            .child(
-                v_flex()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .gap_2()
-                    .child(div().text_sm().font_semibold().child("添加仓库"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(kind_btn(
-                                "kind-smb",
-                                IconName::Network,
-                                "SMB 共享",
-                                SourceKind::Smb,
-                            ))
-                            .child(kind_btn(
-                                "kind-http",
-                                IconName::Globe,
-                                "HTTP / HTTPS",
-                                SourceKind::Http,
-                            ))
-                            .child(kind_btn(
-                                "kind-local",
-                                IconName::Folder,
-                                "本地目录",
-                                SourceKind::Local,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .w(px(190.0))
-                                    .min_w(px(160.0))
-                                    .child(Input::new(&self.new_source_name)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(220.0))
-                                    .child(Input::new(&self.new_source_url)),
-                            )
-                            .when(self.new_source_kind == SourceKind::Local, |el| {
-                                el.child(
-                                    Button::new("browse-local-src")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::FolderOpen)
-                                        .label("选择目录")
-                                        .on_click(cx.listener(move |_, _, window, cx| {
-                                            Self::browse_folder_into(
-                                                src_url_browse.clone(),
-                                                "选择本地分发源目录",
-                                                None,
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("add-source")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("添加并刷新")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_new_source(window, cx);
-                                    })),
-                            ),
-                    ),
-            );
-
-        let install_card = v_flex()
-            .w_full()
-            .p_4()
-            .gap_3()
-            .rounded_xl()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .child(div().text_base().font_semibold().child("默认安装目录"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{mode_desc} · 当前路径 {}", resolved_install_root)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(240.0))
-                            .child(Input::new(&self.install_root_input)),
-                    )
-                    .child(
-                        Button::new("browse-install-root")
-                            .outline()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("选择目录")
-                            .on_click(cx.listener(move |_, _, window, cx| {
-                                Self::browse_folder_into(
-                                    root_browse.clone(),
-                                    "选择默认安装根目录",
-                                    None,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        Button::new("save-install-root")
-                            .primary()
-                            .small()
-                            .label("保存")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_paths_settings(cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(div().text_sm().font_semibold().child("下载并发"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("设置同时下载的任务数量"),
-                            ),
-                    )
-                    .child(concurrency_row),
-            );
-
-        let app_settings_card = v_flex()
-            .w_full()
-            .p_4()
-            .gap_3()
-            .rounded_xl()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .child(div().text_base().font_semibold().child("快速启动与应用行为"))
-            .child(
-                h_flex()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(div().text_sm().font_semibold().child("关闭时最小化到系统托盘"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("通过托盘图标或全局快捷键重新打开"),
-                            ),
-                    )
-                    .child(
-                        Switch::new("cfg-close-tray")
-                            .accessibility_label("关闭时最小化到系统托盘")
-                            .checked(ui_cfg.close_to_tray)
-                            .on_change(cx.listener(|this, checked, _, cx| {
-                                let mut ui = this.snapshot.config.ui.clone();
-                                ui.close_to_tray = *checked;
-                                let eng = Arc::clone(&this.engine);
-                                this.tokio.spawn(async move {
-                                    let _ = eng.update_ui_config(ui).await;
+                                        }
+                                        Ok(()) => {}
+                                    }
                                 });
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(div().text_sm().font_semibold().child("索引开始菜单应用"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("扫描后可在 Drydock 快速启动器中搜索"),
-                            ),
-                    )
-                    .child(
-                        Switch::new("cfg-index-sm")
-                            .accessibility_label("自动索引开始菜单应用")
-                            .checked(ui_cfg.index_start_menu)
-                            .on_change(cx.listener(|this, checked, _, cx| {
-                                let mut ui = this.snapshot.config.ui.clone();
-                                ui.index_start_menu = *checked;
-                                let eng = Arc::clone(&this.engine);
-                                this.tokio.spawn(async move {
-                                    let _ = eng.update_ui_config(ui).await;
-                                });
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_sm().font_semibold().child("快速启动快捷键"))
-                            .when(!ui_cfg.quick_launch_hotkey.is_empty(), |el| {
-                                el.child(Kbd::label(ui_cfg.quick_launch_hotkey.clone()))
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(220.0))
-                                    .child(Input::new(&self.hotkey_input)),
-                            )
-                            .child(
-                                Button::new("save-hotkey")
-                                    .primary()
-                                    .small()
-                                    .label("保存快捷键")
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_hotkey(cx))),
-                            )
-                            .child(
-                                Button::new("hk-alt-space")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Alt+Space")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_hotkey_preset("Alt+Space", window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hk-alt-q")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Alt+Q")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_hotkey_preset("Alt+Q", window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hk-ctrl-shift-space")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Ctrl+Shift+Space")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_hotkey_preset("Ctrl+Shift+Space", window, cx);
-                                    })),
-                            ),
-                    ),
-            );
-
-        let appearance_card = v_flex()
-            .w_full()
-            .p_4()
-            .gap_3()
-            .rounded_xl()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().secondary)
-            .child(div().text_base().font_semibold().child("外观"))
-            .child(
-                h_flex()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(cx.theme().background)
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(div().text_sm().font_semibold().child("深色主题"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("切换明亮或深色界面"),
-                            ),
-                    )
-                    .child(
-                        Switch::new("cfg-dark-theme")
-                            .accessibility_label("深色主题模式")
-                            .checked(is_dark)
-                            .on_change(cx.listener(|this, _, window, cx| {
-                                this.toggle_theme(window, cx);
-                            })),
-                    ),
-            );
-
-        let section_content = match current_section {
-            SettingsSection::Repositories => sources_card.into_any_element(),
-            SettingsSection::Install => install_card.into_any_element(),
-            SettingsSection::QuickLaunch => app_settings_card.into_any_element(),
-            SettingsSection::Appearance => appearance_card.into_any_element(),
-        };
-
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(crate::design::heading(
-                "偏好设置",
-                "连接仓库，让工作区按你的方式运行。",
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .p_2()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(section_button(
-                        "settings-repositories",
-                        "仓库",
-                        SettingsSection::Repositories,
-                    ))
-                    .child(section_button(
-                        "settings-install",
-                        "安装与下载",
-                        SettingsSection::Install,
-                    ))
-                    .child(section_button(
-                        "settings-quick",
-                        "快捷启动",
-                        SettingsSection::QuickLaunch,
-                    ))
-                    .child(section_button(
-                        "settings-appearance",
-                        "外观",
-                        SettingsSection::Appearance,
-                    )),
-            )
-            .child(section_content)
+                                w.close_dialog(cx);
+                            },
+                        )),
+                )
+        });
     }
 }
 
@@ -2502,10 +1483,11 @@ fn chrono_millis() -> u128 {
 impl Render for DrydockApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_width = f32::from(window.viewport_size().width);
-        let compact = viewport_width < 1000.0 || f32::from(window.viewport_size().height) < 700.0;
+        self.narrow_window = viewport_width < 1000.0 || f32::from(window.viewport_size().height) < 660.0;
+        let compact = self.narrow_window || self.rail_requested;
         self.compact_navigation = compact;
-        self.grid_columns = crate::design::library_columns(viewport_width);
-        let workspace = (self.active_tab, false, false, false);
+        self.grid_columns = crate::design::library_columns(viewport_width, compact);
+        let workspace = self.active_tab;
         if self.rendered_workspace != Some(workspace) {
             self.rendered_workspace = Some(workspace);
             if self.install_dialog.is_none()
@@ -2530,6 +1512,31 @@ impl Render for DrydockApp {
             },
         };
 
+        let library = matches!(self.active_tab, NavTab::Installed | NavTab::Store);
+        let content = v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(px(1420.0))
+            .mx_auto()
+            .when(library, |s| s.flex_1().min_h_0().overflow_hidden())
+            .when(!library, |s| s.flex_shrink_0().pb_6())
+            .child(self.render_banners(cx))
+            .child(body);
+        let page = v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .h_full()
+            .px(px(if self.narrow_window { 16.0 } else { 28.0 }))
+            .pt(px(if self.narrow_window { 16.0 } else { 24.0 }));
+        let page = if library {
+            page.overflow_hidden().child(content).into_any_element()
+        } else {
+            page.id(SharedString::from(format!("main-scroll-{:?}", self.active_tab)))
+                .overflow_y_scrollbar()
+                .child(content)
+                .into_any_element()
+        };
         v_flex()
             .size_full()
             .min_h_0()
@@ -2550,29 +1557,8 @@ impl Render for DrydockApp {
                     .w_full()
                     .overflow_hidden()
                     .child(self.render_sidebar(compact, cx))
-                    .child(
-                        v_flex()
-                            .id(SharedString::from(format!("main-scroll-{:?}", self.active_tab)))
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .h_full()
-                            .px(px(if compact { 12.0 } else { 24.0 }))
-                            .py_4()
-                            .overflow_y_scrollbar()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex_shrink_0()
-                                    .max_w(px(1320.0))
-                                    .mx_auto()
-                                    .gap_4()
-                                    .pb_6()
-                                    .child(self.render_banners(cx))
-                                    .child(body),
-                            ),
-                    ),
+                    .child(page),
             )
+            .child(self.render_statusbar(cx))
     }
 }

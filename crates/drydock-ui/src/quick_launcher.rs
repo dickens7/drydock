@@ -25,6 +25,41 @@ use crate::app::apply_theme_preference;
 use crate::format::{UiIconCache, load_brand_icon, open_folder_in_file_manager};
 
 const MAX_QUICK_RESULTS: usize = 30;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    All,
+    Ready,
+    Projects,
+    Catalog,
+}
+
+fn results(items: &[QuickLaunchItem], query: &str, scope: Scope) -> Vec<QuickLaunchItem> {
+    let subset;
+    let source = if scope == Scope::All {
+        items
+    } else {
+        subset = items
+            .iter()
+            .filter(|item| match scope {
+                Scope::All => true,
+                Scope::Ready => matches!(
+                    item.kind,
+                    QuickLaunchKind::DrydockInstalled
+                        | QuickLaunchKind::CustomLocal
+                        | QuickLaunchKind::StartMenu
+                ),
+                Scope::Projects => matches!(item.kind, QuickLaunchKind::UnityProject),
+                Scope::Catalog => matches!(item.kind, QuickLaunchKind::DrydockCatalog),
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        subset.as_slice()
+    };
+    search_quick_launch(source, query, MAX_QUICK_RESULTS)
+        .into_iter()
+        .map(|(item, _)| item)
+        .collect()
+}
 
 /// Action sent back to the main window coordinator when Quick Launcher requests installing
 /// an uninstalled catalog app.
@@ -44,6 +79,7 @@ pub struct QuickLauncherView {
     scroll_handle: ScrollHandle,
     all_items: Vec<QuickLaunchItem>,
     filtered: Vec<QuickLaunchItem>,
+    scope: Scope,
     selected_index: usize,
     was_active: bool,
     activated: bool,
@@ -62,26 +98,19 @@ impl QuickLauncherView {
         let snap = engine.snapshot();
         apply_theme_preference(snap.config.ui.theme, window, cx);
 
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、Unity 项目、拼音全拼或首字母..."));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、项目或拼音首字母"));
 
         let fh = input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
 
         let file_icons = Arc::clone(&snap.file_icons);
         let all_items = build_quick_launch_items(&snap, engine.layout());
-        let filtered = search_quick_launch(&all_items, "", MAX_QUICK_RESULTS)
-            .into_iter()
-            .map(|(item, _)| item)
-            .collect();
+        let filtered = results(&all_items, "", Scope::All);
 
         let input_sub = cx.subscribe_in(&input, window, |this, state, ev, window, cx| match ev {
             InputEvent::Change => {
                 let q = state.read(cx).value().to_string();
-                this.filtered = search_quick_launch(&this.all_items, &q, MAX_QUICK_RESULTS)
-                    .into_iter()
-                    .map(|(item, _)| item)
-                    .collect();
+                this.filtered = results(&this.all_items, &q, this.scope);
                 this.selected_index = 0;
                 this.scroll_handle.scroll_to_item(0);
                 cx.notify();
@@ -109,10 +138,7 @@ impl QuickLauncherView {
                             .map(|item| item.key.clone());
                         view.file_icons = Arc::clone(&next_snap.file_icons);
                         view.all_items = next_items;
-                        view.filtered = search_quick_launch(&view.all_items, &q, MAX_QUICK_RESULTS)
-                            .into_iter()
-                            .map(|(item, _)| item)
-                            .collect();
+                        view.filtered = results(&view.all_items, &q, view.scope);
                         view.selected_index = selected_key
                             .as_ref()
                             .and_then(|key| view.filtered.iter().position(|item| &item.key == key))
@@ -152,11 +178,22 @@ impl QuickLauncherView {
             scroll_handle: ScrollHandle::default(),
             all_items,
             filtered,
+            scope: Scope::All,
             selected_index: 0,
             was_active: initially_active,
             activated: false,
             _subscriptions: vec![input_sub, blur_sub],
         }
+    }
+
+    fn switch_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.scope = scope;
+        let q = self.input.read(cx).value();
+        self.filtered = results(&self.all_items, &q, scope);
+        self.selected_index = 0;
+        self.scroll_handle.scroll_to_item(0);
+        window.focus(&self.input.read(cx).focus_handle(cx), cx);
+        cx.notify();
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -218,6 +255,16 @@ impl QuickLauncherView {
 
     fn handle_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
+            key @ ("1" | "2" | "3" | "4") if ev.keystroke.modifiers.control => {
+                let scope = match key {
+                    "2" => Scope::Ready,
+                    "3" => Scope::Projects,
+                    "4" => Scope::Catalog,
+                    _ => Scope::All,
+                };
+                self.switch_scope(scope, window, cx);
+                cx.stop_propagation();
+            }
             "escape" => {
                 cx.stop_propagation();
                 window.remove_window();
@@ -243,6 +290,7 @@ impl Render for QuickLauncherView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut results_container = v_flex()
             .id("ql-results")
+            .min_h_0()
             .flex_1()
             .w_full()
             .gap_1()
@@ -265,7 +313,7 @@ impl Render for QuickLauncherView {
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child("未找到匹配应用或 Unity 项目（支持中文、全拼、首字母）"),
+                            .child("没有匹配的结果，试试其他关键词或切换到全部。"),
                     ),
             );
         } else {
@@ -292,7 +340,7 @@ impl Render for QuickLauncherView {
                     }
                 };
                 let action_hint = match item.kind {
-                    QuickLaunchKind::DrydockCatalog => "安装",
+                    QuickLaunchKind::DrydockCatalog => "查看安装选项",
                     QuickLaunchKind::UnityProject => "打开项目",
                     _ => "启动",
                 };
@@ -374,7 +422,7 @@ impl Render for QuickLauncherView {
                                                         div()
                                                             .text_xs()
                                                             .text_color(cx.theme().muted_foreground)
-                                                            .child(format!("×{}", item.launch_count)),
+                                                            .child(format!("{} 次", item.launch_count)),
                                                     )
                                                 }),
                                         )
@@ -406,13 +454,28 @@ impl Render for QuickLauncherView {
             }
         }
 
+        let mut scopes = crate::design::segment(cx);
+        for (id, title, scope, tip) in [
+            ("ql-all", "全部", Scope::All, "Ctrl+1"),
+            ("ql-local", "可启动", Scope::Ready, "Ctrl+2"),
+            ("ql-project", "Unity 项目", Scope::Projects, "Ctrl+3"),
+            ("ql-store", "待安装", Scope::Catalog, "Ctrl+4"),
+        ] {
+            scopes = scopes.child(
+                crate::design::segment_button(id, title, self.scope == scope, cx)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, w, cx| this.switch_scope(scope, w, cx))),
+            );
+        }
+        let selected = self.filtered.get(self.selected_index);
+        let can_open_dir = selected.is_some_and(|item| item.open_dir_path.is_some());
         v_flex()
             .size_full()
             .p_3()
             .gap_2()
             .rounded_xl()
-            .border_2()
-            .border_color(cx.theme().primary)
+            .border_1()
+            .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
@@ -446,60 +509,49 @@ impl Render for QuickLauncherView {
                     .child(
                         div().flex_1().child(
                             Input::new(&self.input)
+                                .large()
                                 .prefix(Icon::new(IconName::Search).small())
                                 .cleanable(true),
                         ),
                     )
                     .child(Kbd::label("Esc")),
             )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .items_center()
+                    .child(scopes)
+                    .child(crate::design::section_label(
+                        format!("已索引 {} 项", self.all_items.len()),
+                        cx,
+                    )),
+            )
             .child(results_container.overflow_y_scrollbar())
             .child(
                 h_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .pt_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .justify_between()
+                    .gap_2()
                     .items_center()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                h_flex().gap_1().items_center().child(Kbd::label("↑↓")).child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("选择"),
-                                ),
-                            )
-                            .child(
-                                h_flex().gap_1().items_center().child(Kbd::label("Enter")).child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("启动"),
-                                ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(Kbd::label("Ctrl+Enter"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("目录"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("已索引 {} 项", self.all_items.len())),
-                    ),
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Kbd::label("↑↓"))
+                    .child("选择")
+                    .child(Kbd::label("Ctrl 1–4"))
+                    .child("切换范围")
+                    .when(can_open_dir, |b| {
+                        b.child(Kbd::label("Ctrl Enter")).child("打开目录")
+                    })
+                    .child(div().flex_1())
+                    .child(if self.filtered.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} / {}", self.selected_index + 1, self.filtered.len())
+                    }),
             )
     }
 }

@@ -53,15 +53,20 @@ impl PackagerView {
         let preview = PathBuf::from(&root).join("apps").join(&id).display().to_string();
         let mut steps = h_flex().w_full().gap_2().flex_wrap();
         for (index, id, label) in [
-            (0, "step-source", "01  选择来源"),
-            (1, "step-info", "02  应用信息"),
-            (2, "step-review", "03  确认发布"),
+            (0, "step-source", "1   选择来源"),
+            (1, "step-info", "2   应用信息"),
+            (2, "step-review", "3   确认发布"),
         ] {
             let enabled = index == 0 || (source_ok && (index == 1 || info_ok));
             steps = steps.child(
                 Button::new(id)
                     .ghost()
                     .label(label)
+                    .flex_1()
+                    .h(px(36.0))
+                    .when(index < self.portable_step && enabled, |b| {
+                        b.icon(IconName::Check).text_color(cx.theme().success)
+                    })
                     .disabled(self.busy || !enabled)
                     .when(self.portable_step == index, |button| {
                         button
@@ -308,7 +313,11 @@ impl PackagerView {
                             Button::new("publish-next")
                                 .primary()
                                 .icon(IconName::ChevronRight)
-                                .label("下一步")
+                                .label(if self.portable_step == 0 {
+                                    "填写应用信息"
+                                } else {
+                                    "核对发布内容"
+                                })
                                 .disabled(
                                     self.busy
                                         || if self.portable_step == 0 {
@@ -340,29 +349,18 @@ impl PackagerView {
     pub(super) fn render_workbench(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let root = sanitize_user_path(&self.p_repo_dir.read(cx).value());
         let repo_name = self.p_repo_name.read(cx).value().to_string();
-        let mut tabs = h_flex()
-            .gap_1()
-            .flex_wrap()
-            .pb_3()
-            .border_b_1()
-            .border_color(cx.theme().border);
+        let mut tabs = design::segment(cx).flex_wrap();
         for (id, label, tab) in [
             ("pk-tab-repository", "已发布内容", PackTab::Repository),
             ("pk-tab-portable", "发布应用", PackTab::Portable),
             ("pk-tab-unity", "Unity 编辑器", PackTab::Unity),
+            ("pk-tab-team", "团队推荐", PackTab::Team),
             ("pk-tab-catalog", "索引维护", PackTab::Catalog),
             ("pk-tab-launcher", "客户端更新", PackTab::Launcher),
         ] {
             tabs = tabs.child(
-                Button::new(id)
-                    .ghost()
-                    .label(label)
+                design::segment_button(id, label, self.tab == tab, cx)
                     .disabled(self.busy || self.u_scanning)
-                    .when(self.tab == tab, |button| {
-                        button
-                            .bg(cx.theme().accent)
-                            .text_color(cx.theme().accent_foreground)
-                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
                         cx.notify();
@@ -371,6 +369,7 @@ impl PackagerView {
         }
         let content = match self.tab {
             PackTab::Repository => self.render_repository(cx).into_any_element(),
+            PackTab::Team => self.render_team(cx).into_any_element(),
             PackTab::Portable => self.render_portable_form(cx).into_any_element(),
             PackTab::Unity => self.render_unity_form(cx).into_any_element(),
             PackTab::Catalog => design::surface(cx)
@@ -381,40 +380,37 @@ impl PackagerView {
                 .into_any_element(),
         };
         let signed = self.inventory.as_ref().is_some_and(|inventory| inventory.signed);
+        let intro = match self.tab {
+            PackTab::Repository => "查看当前仓库中的应用，管理版本和发布状态。",
+            PackTab::Team => "维护团队可见的 GitHub 推荐、分类与分组。",
+            PackTab::Portable => "选择来源并填写应用信息，确认后再写入仓库。",
+            PackTab::Unity => "导入编辑器与平台模块，发布前先核对识别结果。",
+            PackTab::Catalog => "维护仓库索引与签名。",
+            PackTab::Launcher => "制作 Drydock 客户端更新包。",
+        };
         v_flex()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .gap_5()
+            .gap_4()
             .child(
                 h_flex()
-                    .w_full()
-                    .justify_between()
                     .items_center()
                     .gap_3()
-                    .flex_wrap()
-                    .child(design::heading(
-                        "发布中心",
-                        "管理团队应用、Unity 版本与分发仓库。",
-                        cx,
-                    ))
-                    .child(design::badge(
-                        if self.busy {
-                            "正在处理"
-                        } else {
-                            "发布者工作区"
-                        },
-                        cx.theme().primary,
-                        cx,
-                    )),
+                    .justify_between()
+                    .child(design::heading("发布中心", intro, cx))
+                    .when(self.busy || self.u_scanning, |b| {
+                        b.child(design::badge("处理中", cx.theme().primary, cx))
+                    }),
             )
-            .child(tabs)
+            .child(h_flex().child(tabs))
             .when(self.tab != PackTab::Launcher, |body| {
                 body.child(
                     v_flex()
                         .w_full()
-                        .p_4()
-                        .gap_4()
+                        .px_4()
+                        .py_3()
+                        .gap_3()
                         .rounded_lg()
                         .border_1()
                         .border_color(cx.theme().border)
@@ -454,12 +450,14 @@ impl PackagerView {
                                         .ghost()
                                         .small()
                                         .icon(IconName::Settings2)
-                                        .label(if self.repo_settings_open {
+                                        .label(if root.is_empty() {
+                                            "填写仓库信息"
+                                        } else if self.repo_settings_open {
                                             "收起设置"
                                         } else {
                                             "仓库设置"
                                         })
-                                        .disabled(self.busy)
+                                        .disabled(self.busy || root.is_empty())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.repo_settings_open = !this.repo_settings_open;
                                             cx.notify();

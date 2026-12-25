@@ -35,6 +35,7 @@ use tokio::runtime::Handle as TokioHandle;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PackTab {
     Repository,
+    Team,
     Portable,
     Unity,
     Catalog,
@@ -121,6 +122,7 @@ pub struct PackagerView {
     repo_search: Entity<InputState>,
     portable_step: u8,
     repo_settings_open: bool,
+    team_form: Option<bool>,
     gh_team_repo: Entity<InputState>,
     gh_team_name: Entity<InputState>,
     gh_team_pattern: Entity<InputState>,
@@ -221,6 +223,7 @@ impl PackagerView {
             repo_search: mk("搜索已发布应用 · 名称 / ID / 拼音", "", window, cx),
             portable_step: 0,
             repo_settings_open: prefill_repo_dir.is_empty(),
+            team_form: None,
             gh_team_repo: mk("owner/repository，例如 sharkdp/bat", "", window, cx),
             gh_team_name: mk("团队显示名称", "", window, cx),
             gh_team_pattern: mk(

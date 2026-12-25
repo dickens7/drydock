@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::design;
 use drydock_core::{
     Engine, EngineSnapshot, ResolvedUnityEditor, UnityEditorOrigin, collect_all_local_unity_editors,
     guess_unity_version_from_exe_path, matches_pinyin_query, normalize_unity_version,
@@ -12,9 +13,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
+use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -51,6 +52,7 @@ pub struct UnityProjectsView {
     editing_project: Option<EditingProject>,
 
     show_editors_panel: bool,
+    needs_editor: bool,
     ext_ver_input: Entity<InputState>,
     ext_exe_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -108,13 +110,16 @@ impl UnityProjectsView {
             expanded_project_id: None,
             editing_project: None,
             show_editors_panel: false,
+            needs_editor: false,
             ext_ver_input,
             ext_exe_input,
             _subscriptions: vec![search_sub],
         }
     }
 
-    pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_editors_panel = false;
+        cx.notify();
         window.focus(&self.search_input.read(cx).focus_handle(cx), cx);
     }
 
@@ -316,7 +321,7 @@ impl UnityProjectsView {
                     .bg(cx.theme().background)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("暂未检测到本机 Unity 编辑器，可在下方手动登记已有 Unity.exe 或从应用库安装。"),
+                    .child("暂未检测到编辑器。在下方登记已有的 Unity.exe，或到「发现应用」安装。"),
             );
         } else {
             for ed in editors {
@@ -448,7 +453,7 @@ impl UnityProjectsView {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("登记非标准路径的 Unity.exe："),
+                            .child("登记其他路径下的 Unity.exe"),
                     )
                     .child(
                         h_flex()
@@ -460,7 +465,7 @@ impl UnityProjectsView {
                                     .outline()
                                     .small()
                                     .icon(IconName::FolderOpen)
-                                    .label("浏览...")
+                                    .label("浏览")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.browse_external_unity_exe(window, cx);
                                     })),
@@ -499,9 +504,9 @@ impl UnityProjectsView {
         let status_tag = if matched_editor.is_some() {
             Tag::success().xsmall().child("已就绪")
         } else if repo_app_id.is_some() {
-            Tag::warning().xsmall().child("源中可安装")
+            Tag::warning().xsmall().child("仓库可安装")
         } else {
-            Tag::danger().xsmall().outline().child("未装该版本")
+            Tag::danger().xsmall().outline().child("缺少编辑器")
         };
 
         let ver_badge = wanted
@@ -574,6 +579,8 @@ impl UnityProjectsView {
         let pid_toggle = pid.clone();
         primary_actions = primary_actions.child(
             Button::new(SharedString::from(format!("uproj-more-{pid_toggle}")))
+                .tooltip("版本、启动参数与项目管理")
+                .aria_expanded(expanded)
                 .ghost()
                 .small()
                 .icon(if expanded {
@@ -595,6 +602,7 @@ impl UnityProjectsView {
         let proj_for_edit = proj.clone();
         let proj_for_auto = proj.clone();
         let pid_rm = pid.clone();
+        let project_title = proj.name.clone();
         let pin_key_click = pin_key;
 
         let mut version_switcher = h_flex().gap_1().items_center().flex_wrap().child(
@@ -602,7 +610,7 @@ impl UnityProjectsView {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .mr_1()
-                .child("绑定编辑器版本:"),
+                .child("编辑器版本"),
         );
         {
             let mut auto_btn = Button::new(SharedString::from(format!("uproj-ver-auto-{pid}")))
@@ -777,7 +785,9 @@ impl UnityProjectsView {
                                             let eng = Arc::clone(&this.engine);
                                             let k = pin_key_click.clone();
                                             this.tokio.spawn(async move {
-                                                let _ = eng.toggle_pin_quick_key(&k).await;
+                                                if let Err(err) = eng.toggle_pin_quick_key(&k).await {
+                                                    eng.set_notice(Some(err.to_string())).await;
+                                                }
                                             });
                                             cx.notify();
                                         })),
@@ -798,13 +808,55 @@ impl UnityProjectsView {
                                         .xsmall()
                                         .icon(IconName::Delete)
                                         .label("移除记录")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let eng = Arc::clone(&this.engine);
+                                        .on_click(cx.listener(move |this, _, w, cx| {
                                             let id = pid_rm.clone();
-                                            this.tokio.spawn(async move {
-                                                let _ = eng.remove_unity_project(&id).await;
+                                            let title = project_title.clone();
+                                            let eng = Arc::clone(&this.engine);
+                                            let runtime = this.tokio.clone();
+                                            w.open_dialog(cx, move |dialog, _, _| {
+                                                let eng = Arc::clone(&eng);
+                                                let id = id.clone();
+                                                let runtime = runtime.clone();
+                                                dialog
+                                                    .title("移除项目记录")
+                                                    .on_ok(|_, _, _| false)
+                                                    .overlay_closable(false)
+                                                    .child(div().text_sm().child(format!(
+                                                        "从列表移除「{title}」？项目目录和编辑器将保留。"
+                                                    )))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .justify_end()
+                                                            .child(
+                                                                Button::new("keep-project")
+                                                                    .outline()
+                                                                    .label("取消")
+                                                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                                                            )
+                                                            .child(
+                                                                Button::new("forget-project")
+                                                                    .danger()
+                                                                    .label("移除记录")
+                                                                    .on_click(move |_, w, cx| {
+                                                                        let eng = Arc::clone(&eng);
+                                                                        let id = id.clone();
+                                                                        runtime.spawn(async move {
+                                                                            if let Err(err) = eng
+                                                                                .remove_unity_project(&id)
+                                                                                .await
+                                                                            {
+                                                                                eng.set_notice(Some(
+                                                                                    err.to_string(),
+                                                                                ))
+                                                                                .await;
+                                                                            }
+                                                                        });
+                                                                        w.close_dialog(cx);
+                                                                    }),
+                                                            ),
+                                                    )
                                             });
-                                            cx.notify();
                                         })),
                                 ),
                         ),
@@ -828,9 +880,16 @@ impl Render for UnityProjectsView {
                 distinct_versions.insert(v);
             }
         }
+        let needs_editor = |project: &UnityProjectConfig| {
+            self.snapshot
+                .effective_unity_project_version(project)
+                .is_none_or(|v| !editors.iter().any(|editor| editor.version == v))
+        };
+        let projects = &self.snapshot.config.unity_projects;
+        let missing = projects.iter().filter(|p| needs_editor(p)).count();
 
         let query = self.search_query.trim();
-        let filtered: Vec<UnityProjectConfig> = self
+        let mut filtered: Vec<UnityProjectConfig> = self
             .snapshot
             .config
             .unity_projects
@@ -841,18 +900,20 @@ impl Render for UnityProjectsView {
                     .effective_unity_project_version(p)
                     .unwrap_or_default();
                 let ver_ok = self.version_filter.as_ref().is_none_or(|wanted| wanted == &ver);
-                ver_ok && matches_pinyin_query(query, &p.name, &[&ver, &p.path, &p.notes, "unity"])
+                (!self.needs_editor || needs_editor(p))
+                    && ver_ok
+                    && matches_pinyin_query(query, &p.name, &[&ver, &p.path, &p.notes, "unity"])
             })
             .cloned()
             .collect();
 
-        let version_filter_bar = if distinct_versions.len() > 1 {
+        let version_filter_bar = if distinct_versions.len() > 1 || self.version_filter.is_some() {
             let mut bar = h_flex().gap_1().items_center().flex_wrap().child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .mr_1()
-                    .child("按版本筛选:"),
+                    .child("编辑器版本"),
             );
             let mut all_btn = Button::new("up-vf-all")
                 .xsmall()
@@ -886,171 +947,218 @@ impl Render for UnityProjectsView {
             None
         };
 
+        filtered.sort_by_cached_key(|p| {
+            !self
+                .snapshot
+                .config
+                .pinned_quick_keys
+                .contains(&format!("unityproj:{}", p.id))
+        });
         let mut list = v_flex().w_full().gap_3();
         if filtered.is_empty() {
-            let (empty_title, empty_detail) = if self.snapshot.config.unity_projects.is_empty() {
+            let empty = projects.is_empty();
+            let (label, help) = if empty {
                 (
-                    "还没有导入 Unity 项目",
-                    "添加项目、扫描工作区，或从本机 Unity Hub 自动发现。",
+                    "还没有 Unity 项目",
+                    "选择单个项目目录，或从工作区和 Unity Hub 批量导入。",
                 )
-            } else if !self.search_query.trim().is_empty() {
-                ("没有匹配的 Unity 项目", "试试其他名称、路径、备注或版本号。")
+            } else if self.needs_editor && missing == 0 {
+                ("所有项目均已匹配编辑器", "可以清除筛选，选择一个项目打开。")
             } else {
-                ("当前筛选条件下没有项目", "清除版本筛选以查看全部项目。")
+                ("没有匹配的项目", "更换关键词、版本或编辑器状态。")
             };
             list = list.child(
-                v_flex()
-                    .w_full()
-                    .py_12()
-                    .px_6()
-                    .gap_3()
-                    .items_center()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(
-                        Icon::new(IconName::Cpu)
-                            .large()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .child(div().text_base().font_semibold().child(empty_title))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(empty_detail),
-                    ),
-            );
-        } else {
-            for proj in &filtered {
-                list = list.child(self.render_project_card(proj, &editors, cx));
-            }
-        }
-
-        v_flex()
-            .w_full()
-            .gap_4()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap(px(2.0))
-                            .child(div().text_xl().font_bold().child("Unity 项目"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "已登记 {} 个项目 · 本机可用 {} 个 Unity 编辑器版本",
-                                        self.snapshot.config.unity_projects.len(),
-                                        editors.len()
-                                    )),
-                            ),
-                    )
+                design::surface(cx)
+                    .child(design::empty(IconName::Cpu, label, help, cx))
                     .child(
                         h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("up-add-project")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label("添加项目")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_single_project(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("up-auto-discover")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("自动发现")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.auto_discover_projects(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("up-scan-ws")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::FolderOpen)
-                                    .label("扫描工作区")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.import_workspace(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("up-toggle-editors")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Cpu)
-                                    .label(format!("编辑器 ({})", editors.len()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_editors_panel = !this.show_editors_panel;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .when(self.show_editors_panel, |el| {
-                el.child(self.render_editors_panel(&editors, cx))
-            })
-            .when_some(self.editing_project.as_ref(), |el, edit| {
-                el.child(
-                    v_flex()
-                        .w_full()
-                        .p_4()
-                        .gap_3()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(cx.theme().primary)
-                        .bg(cx.theme().secondary)
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .child(format!("项目启动参数与备注：{}", edit.project_name)),
-                        )
-                        .child(Input::new(&edit.args_input))
-                        .child(Input::new(&edit.notes_input))
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("up-edit-cancel")
-                                        .ghost()
-                                        .small()
-                                        .label("取消")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.editing_project = None;
+                            .gap_3()
+                            .justify_center()
+                            .pb_3()
+                            .when(!empty, |r| {
+                                r.child(
+                                    Button::new("up-reset")
+                                        .outline()
+                                        .label("清除搜索与筛选")
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.search_input.update(cx, |s, cx| s.set_value("", w, cx));
+                                            this.needs_editor = false;
+                                            this.version_filter = None;
                                             cx.notify();
                                         })),
                                 )
+                            })
+                            .when(empty, |r| {
+                                r.child(
+                                    Button::new("up-hub")
+                                        .outline()
+                                        .label("从 Unity Hub 导入")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.auto_discover_projects(cx)),
+                                        ),
+                                )
+                            }),
+                    ),
+            );
+        } else {
+            for project in &filtered {
+                list = list.child(self.render_project_card(project, &editors, cx));
+            }
+        }
+        let tabs = design::segment(cx)
+            .child(
+                design::segment_button(
+                    "up-all",
+                    format!("全部项目  {}", projects.len()),
+                    !self.show_editors_panel && !self.needs_editor,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_editors_panel = false;
+                    this.needs_editor = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                design::segment_button(
+                    "up-missing",
+                    format!("缺少编辑器  {missing}"),
+                    !self.show_editors_panel && self.needs_editor,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_editors_panel = false;
+                    this.needs_editor = true;
+                    cx.notify();
+                })),
+            )
+            .child(
+                design::segment_button(
+                    "up-editors",
+                    format!("编辑器  {}", editors.len()),
+                    self.show_editors_panel,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_editors_panel = true;
+                    cx.notify();
+                })),
+            );
+        let page = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_2xl().font_bold().child("Unity 项目"))
+                    .when(!self.show_editors_panel, |header| {
+                        header.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
                                 .child(
-                                    Button::new("up-edit-save")
-                                        .primary()
+                                    Button::new("up-auto-discover")
+                                        .outline()
                                         .small()
-                                        .label("保存配置")
+                                        .icon(IconName::RefreshCw)
+                                        .label("从 Hub 导入")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_edit_panel(cx);
+                                            this.auto_discover_projects(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("up-scan-ws")
+                                        .outline()
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .label("扫描工作区")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.import_workspace(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("up-add-project")
+                                        .primary()
+                                        .icon(IconName::Plus)
+                                        .label("添加项目")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_single_project(window, cx);
                                         })),
                                 ),
-                        ),
-                )
-            })
-            .child(
-                Input::new(&self.search_input)
-                    .prefix(Icon::new(IconName::Search).small())
-                    .cleanable(true),
+                        )
+                    }),
             )
-            .when_some(version_filter_bar, |el, bar| el.child(bar))
-            .child(list.overflow_y_scrollbar())
+            .child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .child(tabs)
+                    .when(!self.show_editors_panel, |r| {
+                        r.child(
+                            div().w(px(263.0)).child(
+                                Input::new(&self.search_input)
+                                    .prefix(Icon::new(IconName::Search).small())
+                                    .cleanable(true),
+                            ),
+                        )
+                    }),
+            );
+        if self.show_editors_panel {
+            return page.child(self.render_editors_panel(&editors, cx));
+        }
+        page.when_some(self.editing_project.as_ref(), |el, edit| {
+            el.child(
+                v_flex()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(format!("项目启动参数与备注：{}", edit.project_name)),
+                    )
+                    .child(Input::new(&edit.args_input))
+                    .child(Input::new(&edit.notes_input))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("up-edit-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editing_project = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("up-edit-save")
+                                    .primary()
+                                    .small()
+                                    .label("保存配置")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_edit_panel(cx);
+                                    })),
+                            ),
+                    ),
+            )
+        })
+        .when_some(version_filter_bar, |el, bar| el.child(bar))
+        .child(list)
     }
 }

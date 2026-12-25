@@ -3,10 +3,10 @@ use drydock_manifest::ThemePreference;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
-use gpui_kit::{App, Div, Hsla, IntoElement, ParentElement, Styled, Window, div, px, rgb};
+use gpui_kit::{App, Div, Hsla, ParentElement, Styled, Window, div, px, rgb};
 
-pub const EDITION: &str = "WORKSPACE 05.2";
-pub const SIDEBAR_WIDTH: f32 = 208.0;
+pub const EDITION: &str = "WORKSPACE 06";
+pub const SIDEBAR_WIDTH: f32 = 216.0;
 
 pub fn apply(preference: ThemePreference, window: &mut Window, cx: &mut App) {
     let dark = preference == ThemePreference::Dark;
@@ -18,37 +18,37 @@ pub fn apply(preference: ThemePreference, window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         let color = |dark_hex, light_hex| Hsla::from(rgb(if dark { dark_hex } else { light_hex }));
         let c = &mut theme.colors;
-        c.background = color(0x121820, 0xf4f7f9);
-        c.foreground = color(0xeaf0f6, 0x182731);
-        c.secondary = color(0x1b2430, 0xffffff);
+        c.background = color(0x10131b, 0xf4f6fb);
+        c.foreground = color(0xf3f6ff, 0x172039);
+        c.secondary = color(0x1b202c, 0xffffff);
         c.secondary_foreground = c.foreground;
-        c.secondary_hover = color(0x253341, 0xe9f0f3);
-        c.secondary_active = color(0x2d3c49, 0xe0e9ee);
-        c.border = color(0x2b3744, 0xdde5eb);
-        c.muted = color(0x222e3b, 0xe8eef2);
-        c.muted_foreground = color(0x9eafbf, 0x576c7b);
-        c.primary = color(0x75dfbd, 0x087969);
-        c.warning = color(0xf3c76b, 0x8a5500);
+        c.secondary_hover = color(0x252e40, 0xedf2fd);
+        c.secondary_active = color(0x303b53, 0xe0e9fa);
+        c.border = color(0x30384a, 0xdfe5ef);
+        c.muted = color(0x272e3f, 0xebeff7);
+        c.muted_foreground = color(0xa5b1c7, 0x566682);
+        c.primary = color(0x8db4ff, 0x285bdc);
+        c.warning = color(0xffca74, 0x985509);
         c.warning_foreground = color(0x2a210c, 0xffffff);
-        c.danger = color(0xf48490, 0xb02d40);
+        c.danger = color(0xff91a2, 0xba304c);
         c.danger_foreground = color(0x281118, 0xffffff);
-        c.success = color(0x75dfbd, 0x087969);
-        c.success_foreground = color(0x102c25, 0xffffff);
-        c.primary_hover = color(0x92ebcf, 0x066759);
-        c.primary_active = color(0x56c7a3, 0x05564b);
-        c.primary_foreground = color(0x102c25, 0xffffff);
-        c.accent = color(0x203a35, 0xdeeee9);
-        c.accent_foreground = color(0x9aebd0, 0x076654);
-        c.sidebar = color(0x0e141c, 0xeef3f6);
+        c.success = color(0x67dfb6, 0x067451);
+        c.success_foreground = color(0x092d22, 0xffffff);
+        c.primary_hover = color(0xaccaff, 0x174bcc);
+        c.primary_active = color(0x749ffa, 0x143dae);
+        c.primary_foreground = color(0x0e2046, 0xffffff);
+        c.accent = color(0x243758, 0xe1ebff);
+        c.accent_foreground = color(0xabcaff, 0x1d4abd);
+        c.sidebar = color(0x151924, 0xffffff);
         c.sidebar_foreground = c.foreground;
-        c.sidebar_border = c.border;
+        c.sidebar_border = color(0x292e3b, 0xdce1ea);
         c.sidebar_accent = c.accent;
         c.sidebar_accent_foreground = c.accent_foreground;
         c.sidebar_primary = c.primary;
         c.sidebar_primary_foreground = c.primary_foreground;
         c.popover = c.secondary;
         c.popover_foreground = c.foreground;
-        c.input = c.border;
+        c.input = color(0x3b4457, 0xc9d1e0);
         c.ring = c.primary;
         c.caret = c.primary;
         c.progress_bar = c.primary;
@@ -79,18 +79,19 @@ pub fn apply(preference: ThemePreference, window: &mut Window, cx: &mut App) {
         c.tab_active = c.secondary;
         c.tab_active_foreground = c.primary;
         c.tab_foreground = c.muted_foreground;
-        c.scrollbar_thumb = c.border;
+        c.scrollbar_thumb = color(0x4c566d, 0xc4cddd);
         c.scrollbar_thumb_hover = c.muted_foreground;
-        theme.radius = px(7.0);
+        theme.radius = px(8.0);
         theme.radius_lg = px(12.0);
-        theme.font_size = px(14.0);
+        theme.font_size = px(16.0);
         theme.focus_ring = true;
     });
 }
 
 pub fn heading(title: impl Into<String>, subtitle: impl Into<String>, cx: &App) -> Div {
     v_flex()
-        .gap_2()
+        .min_w_0()
+        .gap_1()
         .child(div().text_2xl().font_bold().child(title.into()))
         .child(
             div()
@@ -105,7 +106,7 @@ pub fn surface(cx: &App) -> Div {
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .p_5()
+        .p_4()
         .gap_4()
         .rounded_xl()
         .border_1()
@@ -121,30 +122,68 @@ pub fn section_label(label: impl Into<String>, cx: &App) -> Div {
         .child(label.into())
 }
 
-pub fn badge(label: impl Into<String>, tone: Hsla, cx: &App) -> Div {
+pub fn wash(color: Hsla, alpha: f32) -> Hsla {
+    Hsla { a: alpha, ..color }
+}
+
+pub fn badge(label: impl Into<String>, tone: Hsla, _cx: &App) -> Div {
     h_flex()
-        .gap_2()
+        .gap_1()
         .items_center()
+        .flex_shrink_0()
         .px_2()
         .py_1()
         .rounded_md()
-        .bg(cx.theme().background)
+        .bg(wash(tone, 0.11))
         .text_xs()
+        .font_medium()
         .text_color(tone)
-        .child(div().size(px(5.0)).rounded_full().bg(tone))
         .child(label.into())
 }
 
-pub fn empty(icon: IconName, title: &str, description: &str, cx: &App) -> impl IntoElement {
+/// One toolbar treatment for filters and view choices across all workspaces.
+pub fn segment(cx: &App) -> Div {
+    h_flex()
+        .items_center()
+        .gap_1()
+        .p(px(3.0))
+        .rounded_lg()
+        .bg(cx.theme().muted)
+}
+
+pub fn segment_button(
+    id: &'static str,
+    name: impl Into<String>,
+    selected: bool,
+    cx: &App,
+) -> gpui_kit::component::button::Button {
+    use gpui_kit::component::button::{Button, ButtonVariants};
+    let b = Button::new(id)
+        .ghost()
+        .small()
+        .label(name.into())
+        .aria_selected(selected)
+        .h(px(30.0));
+    if selected {
+        b.bg(cx.theme().secondary)
+            .text_color(cx.theme().primary)
+            .font_semibold()
+    } else {
+        b.text_color(cx.theme().muted_foreground)
+    }
+}
+
+pub fn empty(icon: IconName, title: &str, description: &str, cx: &App) -> Div {
     v_flex()
         .w_full()
-        .py_10()
-        .px_6()
-        .gap_3()
+        .py_6()
+        .px_4()
+        .gap_2()
         .items_center()
         .child(
             h_flex()
-                .size(px(56.0))
+                .size(px(52.0))
+                .mb_2()
                 .rounded_xl()
                 .items_center()
                 .justify_center()
@@ -154,7 +193,7 @@ pub fn empty(icon: IconName, title: &str, description: &str, cx: &App) -> impl I
         .child(div().text_lg().font_semibold().child(title.to_owned()))
         .child(
             div()
-                .max_w(px(540.0))
+                .max_w(px(520.0))
                 .text_center()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -162,14 +201,13 @@ pub fn empty(icon: IconName, title: &str, description: &str, cx: &App) -> impl I
         )
 }
 
-pub fn library_columns(viewport_width: f32) -> u16 {
-    let sidebar = if viewport_width < 1000.0 {
-        180.0
-    } else {
-        SIDEBAR_WIDTH
-    };
-    let inset = if viewport_width < 1000.0 { 24.0 } else { 48.0 };
-    (((viewport_width - sidebar - inset) / 290.0).floor() as u16).clamp(1, 4)
+pub const RAIL_WIDTH: f32 = 68.0;
+
+pub fn library_columns(viewport_width: f32, rail: bool) -> u16 {
+    let sidebar = if rail { RAIL_WIDTH } else { SIDEBAR_WIDTH };
+    let inset = if viewport_width < 1000.0 { 32.0 } else { 56.0 };
+    let available = (viewport_width - sidebar - inset).min(1420.0);
+    ((available / 306.0).floor() as u16).clamp(1, 4)
 }
 
 #[cfg(test)]
@@ -177,13 +215,15 @@ mod tests {
     use super::library_columns;
     #[test]
     fn columns_fit_the_content_area_and_are_bounded() {
-        assert_eq!(library_columns(960.0), 2);
-        assert_eq!(library_columns(1360.0), 3);
-        assert_eq!(library_columns(1920.0), 4);
-        assert_eq!(library_columns(600.0), 1);
+        assert_eq!(library_columns(800.0, true), 2);
+        assert_eq!(library_columns(960.0, true), 2);
+        assert_eq!(library_columns(1100.0, false), 2);
+        assert_eq!(library_columns(1360.0, false), 3);
+        assert_eq!(library_columns(1360.0, true), 4);
+        assert_eq!(library_columns(1920.0, false), 4);
+        assert_eq!(library_columns(600.0, true), 1);
     }
 }
-
 /// Reserve caption, modal title and padding in logical pixels, including high-DPI displays.
 pub fn dialog_body_height(viewport_height: f32) -> f32 {
     (viewport_height - 132.0).clamp(120.0, 780.0)

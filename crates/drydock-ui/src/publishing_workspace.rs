@@ -244,6 +244,108 @@ impl PackagerView {
         for app in &filtered {
             rows = rows.child(self.render_repository_app(app, cx));
         }
+        let message = if self.inventory_loading {
+            "正在读取仓库清单…"
+        } else if self.inventory.is_none() {
+            "选择上方仓库目录，再点击「读取仓库」。"
+        } else if total == 0 {
+            "这个仓库还没有应用。点击「发布应用」添加第一个版本。"
+        } else {
+            "没有匹配的应用，试试名称、ID 或拼音。"
+        };
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .gap_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_lg().font_semibold().child("已发布内容"))
+                    .child(
+                        Tag::secondary()
+                            .small()
+                            .child(format!("{total} 个应用 · {versions} 个版本")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("repo-new-app")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("发布应用")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.portable_step = 0;
+                                this.tab = PackTab::Portable;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(total > 0, |p| {
+                p.child(
+                    Input::new(&self.repo_search)
+                        .prefix(Icon::new(IconName::Search).small())
+                        .cleanable(true),
+                )
+            })
+            .when_some(self.inventory_error.clone(), |body, message| {
+                body.child(
+                    div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(cx.theme().secondary)
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(message),
+                )
+            })
+            .when(
+                self.inventory.as_ref().is_some_and(|inventory| inventory.signed),
+                |body| {
+                    body.child(self.path_row(
+                        "已签名仓库：移除或修复模块时需要原签名私钥（仅在本机使用）",
+                        "repo-signing-key",
+                        &self.c_sign_key,
+                        BrowseSpec::file("选择仓库原签名私钥", "Key", &["key"]),
+                        cx,
+                    ))
+                },
+            )
+            .when(filtered.is_empty(), |body| {
+                body.child(
+                    v_flex()
+                        .w_full()
+                        .py_8()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .large()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(message),
+                        ),
+                )
+            })
+            .child(rows)
+            .when(total > 0, |b| {
+                b.child(
+                    div().text_xs().text_color(cx.theme().muted_foreground).child(
+                        "下架只影响仓库分发。已安装的应用和历史包会保留，元数据备份位于 .drydock-trash。",
+                    ),
+                )
+            })
+    }
+
+    pub(super) fn render_team(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut team_rows = v_flex().w_full().min_w_0().flex_shrink_0().gap_2();
         if let Some(inventory) = &self.inventory {
             for item in &inventory.github_apps {
@@ -286,73 +388,268 @@ impl PackagerView {
                 );
             }
         }
-        let message = if self.inventory_loading {
-            "正在读取仓库清单…"
-        } else if self.inventory.is_none() {
-            "选择上方仓库目录，再点击「读取仓库」。"
-        } else if total == 0 {
-            "这个仓库还没有应用。点击「发布应用」添加第一个版本。"
-        } else {
-            "没有匹配的应用，试试名称、ID 或拼音。"
-        };
-        v_flex().w_full().min_w_0().flex_shrink_0().gap_4()
-            .child(h_flex().w_full().gap_3().items_center().flex_wrap()
-                .child(div().text_lg().font_semibold().child("已发布内容"))
-                .child(Tag::secondary().small().child(format!("{total} 个应用 · {versions} 个版本")))
-                .child(div().flex_1())
-                .child(Button::new("repo-new-app").primary().small().icon(IconName::Plus).label("发布应用").disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| { this.portable_step = 0; this.tab = PackTab::Portable; cx.notify(); }))))
-            .child(Input::new(&self.repo_search).prefix(Icon::new(IconName::Search).small()).cleanable(true))
-            .child(v_flex().w_full().min_w_0().flex_shrink_0().gap_3().p_4().rounded_xl().border_1().border_color(cx.theme().border)
-                .child(h_flex().gap_2().items_center()
-                    .child(Icon::new(IconName::Github).text_color(cx.theme().primary))
-                    .child(v_flex().flex_1().gap_1()
-                        .child(div().text_base().font_semibold().child("团队 GitHub 推荐"))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                            .child("写入共享仓库 catalog.json。团队成员刷新仓库后即可看到；不会替个人订阅或自动安装。"))))
-                .when(self.inventory.is_none(), |body| body.child(div().text_sm().text_color(cx.theme().muted_foreground).child("先读取仓库，再管理团队推荐。")))
-                .when(self.inventory.is_some(), |body| body
-                    .child(v_flex().gap_2().p_3().rounded_lg().bg(cx.theme().secondary)
-                        .child(div().text_sm().font_semibold().child("分类与团队目录"))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child("使用稳定 ID=显示名称 格式；每个团队当前关联全部分类。修改后会保留项目，并解除已删除团队/分类的引用。"))
-                        .child(v_flex().gap_1().child(div().text_xs().child("软件分类")).child(Input::new(&self.gh_directory_categories)))
-                        .child(v_flex().gap_1().child(div().text_xs().child("部门 / 团队")).child(Input::new(&self.gh_directory_teams)))
-                        .child(h_flex().justify_end().child(Button::new("repo-team-directory-save").outline().small().label("保存分类与团队目录").disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_team_directory(cx))))))
-                    .child(h_flex().gap_2().flex_wrap()
-                        .child(v_flex().flex_1().min_w(px(220.0)).gap_1().child(div().text_xs().child("GitHub 项目")).child(Input::new(&self.gh_team_repo)))
-                        .child(v_flex().flex_1().min_w(px(160.0)).gap_1().child(div().text_xs().child("团队显示名称")).child(Input::new(&self.gh_team_name))))
-                    .child(h_flex().gap_2().flex_wrap()
-                        .child(v_flex().flex_1().min_w(px(220.0)).gap_1().child(div().text_xs().child("Release 资产匹配规则")).child(Input::new(&self.gh_team_pattern)))
-                        .child(v_flex().flex_1().min_w(px(220.0)).gap_1().child(div().text_xs().child("安装方式")).child(Input::new(&self.gh_team_mode))))
-                    .when(self.gh_team_mode.read(cx).value() == "portable-zip" || self.gh_team_mode.read(cx).value() == "standalone-exe", |body| body
-                        .child(v_flex().gap_1().child(div().text_xs().child("包内启动路径")).child(Input::new(&self.gh_team_entrypoint))))
-                    .child(h_flex().gap_2().flex_wrap()
-                        .child(v_flex().flex_1().min_w(px(180.0)).gap_1().child(div().text_xs().child("分类 ID")).child(Input::new(&self.gh_team_category)))
-                        .child(v_flex().flex_1().min_w(px(180.0)).gap_1().child(div().text_xs().child("团队策略 · required / recommended / optional")).child(Input::new(&self.gh_team_policy))))
-                    .child(v_flex().gap_1().child(div().text_xs().child("分配团队 ID · 逗号分隔")).child(Input::new(&self.gh_team_ids)))
-                    .child(h_flex().gap_2().flex_wrap()
-                        .child(v_flex().flex_1().min_w(px(180.0)).gap_1().child(div().text_xs().child("最低允许版本 · SemVer")).child(Input::new(&self.gh_team_minimum)))
-                        .child(v_flex().flex_1().min_w(px(180.0)).gap_1().child(div().text_xs().child("推荐版本 · SemVer")).child(Input::new(&self.gh_team_recommended))))
-                    .child(v_flex().gap_1().child(div().text_xs().child("团队说明")).child(Input::new(&self.gh_team_description)))
-                    .child(h_flex().gap_2().flex_wrap().justify_between().items_center()
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child("默认稳定版；ZIP 解压剥离 1 层；更新时不额外保留目录。"))
-                        .child(Button::new("repo-team-save").primary().icon(IconName::Plus).label("保存团队推荐").disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_team_recommendation(cx))))))
-                .child(team_rows))
-            .when_some(self.inventory_error.clone(), |body, message| body.child(div().p_3().rounded_lg()
-                .bg(cx.theme().secondary).text_sm().text_color(cx.theme().danger).child(message)))
-            .when(self.inventory.as_ref().is_some_and(|inventory| inventory.signed), |body| body.child(self.path_row(
-                "已签名仓库：移除或修复模块时需要原签名私钥（仅在本机使用）", "repo-signing-key", &self.c_sign_key,
-                BrowseSpec::file("选择仓库原签名私钥", "Key", &["key"]), cx)))
-            .when(filtered.is_empty(), |body| body.child(v_flex().w_full().py_8().gap_3().items_center()
-                .child(Icon::new(IconName::Folder).large().text_color(cx.theme().muted_foreground))
-                .child(div().text_sm().text_color(cx.theme().muted_foreground).child(message))))
-            .child(rows)
-            .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                .child("移除 = 从仓库下架。不会卸载用户已安装的应用；历史包保留供旧客户端使用，元数据备份在 .drydock-trash。"))
+        let count = self.inventory.as_ref().map_or(0, |i| i.github_apps.len());
+        let toolbar = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(Icon::new(IconName::Github).text_color(cx.theme().primary))
+            .child(div().font_semibold().child(format!("团队推荐  {count}")))
+            .child(div().flex_1())
+            .child(
+                Button::new("directory-tools")
+                    .outline()
+                    .small()
+                    .icon(IconName::Settings2)
+                    .label(if self.team_form == Some(false) {
+                        "收起目录"
+                    } else {
+                        "分类与团队"
+                    })
+                    .disabled(self.busy || self.inventory.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.team_form = (this.team_form != Some(false)).then_some(false);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("recommend-new")
+                    .primary()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label(if self.team_form == Some(true) {
+                        "收起表单"
+                    } else {
+                        "添加推荐"
+                    })
+                    .disabled(self.busy || self.inventory.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.team_form = (this.team_form != Some(true)).then_some(true);
+                        cx.notify();
+                    })),
+            );
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_4()
+            .child(toolbar)
+            .when_some(self.inventory_error.clone(), |body, message| {
+                body.child(
+                    div()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(cx.theme().secondary)
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(message),
+                )
+            })
+            .when(self.inventory.is_none(), |body| {
+                body.child(crate::design::empty(
+                    IconName::HardDrive,
+                    "先读取仓库",
+                    "选择仓库目录并读取内容后，即可维护分组和推荐项目。",
+                    cx,
+                ))
+            })
+            .when(
+                self.inventory.is_some() && self.team_form == Some(false),
+                |body| {
+                    body.child(
+                        v_flex()
+                            .gap_2()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(cx.theme().secondary)
+                            .child(div().text_sm().font_semibold().child("分类与团队目录"))
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                                "按 ID=名称 填写。每个团队关联全部分类。移除分组会解除对应关联，保留项目。",
+                            ))
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child("软件分类"))
+                                    .child(Input::new(&self.gh_directory_categories)),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().child("部门 / 团队"))
+                                    .child(Input::new(&self.gh_directory_teams)),
+                            )
+                            .child(
+                                h_flex().justify_end().child(
+                                    Button::new("repo-team-directory-save")
+                                        .outline()
+                                        .small()
+                                        .label("保存分类与团队目录")
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, _, _, cx| this.save_team_directory(cx))),
+                                ),
+                            ),
+                    )
+                },
+            )
+            .when(self.inventory.is_some() && self.team_form == Some(true), |body| {
+                body.child(
+                    crate::design::surface(cx)
+                        .gap_3()
+                        .child(div().font_semibold().child("推荐 GitHub 应用"))
+                        .child(crate::design::section_label(
+                            "保存后将写入共享仓库，成员同步后可自行选择是否订阅。",
+                            cx,
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .gap_1()
+                                        .child(div().text_xs().child("GitHub 项目"))
+                                        .child(Input::new(&self.gh_team_repo)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(160.0))
+                                        .gap_1()
+                                        .child(div().text_xs().child("团队显示名称"))
+                                        .child(Input::new(&self.gh_team_name)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .gap_1()
+                                        .child(div().text_xs().child("Release 资产匹配规则"))
+                                        .child(Input::new(&self.gh_team_pattern)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .gap_1()
+                                        .child(div().text_xs().child("安装方式"))
+                                        .child(Input::new(&self.gh_team_mode)),
+                                ),
+                        )
+                        .when(
+                            self.gh_team_mode.read(cx).value() == "portable-zip"
+                                || self.gh_team_mode.read(cx).value() == "standalone-exe",
+                            |body| {
+                                body.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_xs().child("包内启动路径"))
+                                        .child(Input::new(&self.gh_team_entrypoint)),
+                                )
+                            },
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .gap_1()
+                                        .child(div().text_xs().child("分类 ID"))
+                                        .child(Input::new(&self.gh_team_category)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .child("团队策略 · required / recommended / optional"),
+                                        )
+                                        .child(Input::new(&self.gh_team_policy)),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().child("分配团队 ID · 逗号分隔"))
+                                .child(Input::new(&self.gh_team_ids)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .gap_1()
+                                        .child(div().text_xs().child("最低允许版本 · SemVer"))
+                                        .child(Input::new(&self.gh_team_minimum)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .gap_1()
+                                        .child(div().text_xs().child("推荐版本 · SemVer"))
+                                        .child(Input::new(&self.gh_team_recommended)),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().child("团队说明"))
+                                .child(Input::new(&self.gh_team_description)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("使用稳定版，ZIP 去掉一层目录，更新时不额外保留目录。"),
+                                )
+                                .child(
+                                    Button::new("repo-team-save")
+                                        .primary()
+                                        .icon(IconName::Plus)
+                                        .label("保存团队推荐")
+                                        .disabled(self.busy)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.save_team_recommendation(cx)),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .when(
+                self.inventory.is_some() && count == 0 && self.team_form.is_none(),
+                |body| {
+                    body.child(crate::design::empty(
+                        IconName::Github,
+                        "暂无团队推荐",
+                        "添加推荐后，成员可在 GitHub 订阅页查看并按需安装。",
+                        cx,
+                    ))
+                },
+            )
+            .child(team_rows)
     }
-
     fn render_repository_app(&self, app: &RepositoryApp, cx: &mut Context<Self>) -> impl IntoElement {
         let expanded = self.expanded_repo_app.as_deref() == Some(&app.folder);
         let expand_id = app.folder.clone();
