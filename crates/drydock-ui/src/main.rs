@@ -12,6 +12,7 @@ mod format;
 mod github_view;
 mod packager_view;
 mod quick_launcher;
+mod sync_bridge;
 mod unity_projects_view;
 
 use std::path::PathBuf;
@@ -92,6 +93,20 @@ fn main() {
         cleanup_old_binaries(cli.wait_pid);
     }
 
+    // A preview may talk only to a fixture explicitly placed inside its disposable root.
+    let sync_access = if !cli.ui_preview {
+        sync_bridge::Access::Live
+    } else if cli.root.as_ref().is_some_and(|root| {
+        std::env::var_os("FREESYNC_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .as_ref()
+            == Some(root)
+            && root.join("freesyncd.endpoint.json").is_file()
+    }) {
+        sync_bridge::Access::Fixture
+    } else {
+        sync_bridge::Access::Disabled
+    };
     let layout = match PathLayout::detect(cli.portable, cli.root) {
         Ok(l) => l,
         Err(e) => {
@@ -152,7 +167,11 @@ fn main() {
     let init_snap = engine.snapshot();
     let initial_recent = build_recent_menu_items(&init_snap, engine.layout());
     let (desktop_service, mut desktop_rx, desktop_tx) = DesktopService::start(
-        &init_snap.config.ui.quick_launch_hotkey,
+        if startup_preview {
+            ""
+        } else {
+            &init_snap.config.ui.quick_launch_hotkey
+        },
         TRAY_ICON_RGBA_32,
         initial_recent,
     );
@@ -235,7 +254,11 @@ fn main() {
 
             let eng_close = Arc::clone(&eng_open);
             let q_flag = Arc::clone(&quitting_close);
-            window.on_window_should_close(cx, move |window, _cx| {
+            window.on_window_should_close(cx, move |window, app| {
+                if startup_preview {
+                    app.quit();
+                    return true;
+                }
                 if q_flag.load(Ordering::SeqCst) {
                     return true;
                 }
@@ -261,6 +284,7 @@ fn main() {
                     ql_cb_tx_open,
                     icons_open,
                     packager_enabled,
+                    sync_access,
                     window,
                     cx,
                 )
@@ -297,7 +321,10 @@ fn main() {
                             });
                         }
                     }
-                    DesktopEvent::ShowPackagerWindow => {
+                    DesktopEvent::ShowPackagerWindow
+                    | DesktopEvent::ShowDevices
+                    | DesktopEvent::SendFile
+                    | DesktopEvent::SetSharingPaused(_) => {
                         let hwnd = hwnd_ev.load(Ordering::SeqCst);
                         show_and_focus_hwnd(hwnd);
                         let win_opt = main_win_ev.lock().ok().and_then(|g| *g);
@@ -305,7 +332,12 @@ fn main() {
                         if let (Some(wh), Some(ent)) = (win_opt, ent_opt) {
                             let _ = cx.update_window(wh, |_, window, cx| {
                                 window.activate_window();
-                                ent.update(cx, |app, cx| app.open_packager(window, cx));
+                                ent.update(cx, |app, cx| match ev {
+                                    DesktopEvent::ShowPackagerWindow => app.open_packager(window, cx),
+                                    DesktopEvent::SendFile => app.start_send(None, cx),
+                                    DesktopEvent::SetSharingPaused(pause) => app.tray_share(pause, cx),
+                                    _ => app.show_devices(cx),
+                                });
                             });
                         }
                     }
@@ -328,7 +360,13 @@ fn main() {
                         let ic_ql = Arc::clone(&icons_ev);
                         let ql_slot = Arc::clone(&ql_win_ev);
                         cx.update(|cx| {
-                            open_quick_launcher_window(eng_ql, tk_ql, cb_ql, ic_ql, ql_slot, cx);
+                            let devices = main_ent_ev
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .map(|app| app.read(cx).device_shortcuts())
+                                .unwrap_or_default();
+                            open_quick_launcher_window(eng_ql, tk_ql, cb_ql, ic_ql, ql_slot, devices, cx);
                         });
                     }
                     DesktopEvent::RefreshCatalog => {
@@ -362,21 +400,20 @@ fn main() {
         let main_ent_cb = Arc::clone(&main_entity);
         cx.spawn(async move |cx| {
             while let Some(cb) = ql_cb_rx.recv().await {
-                match cb {
-                    QuickLauncherCallback::OpenInstallInMain(app_id) => {
-                        let hwnd = hwnd_cb.load(Ordering::SeqCst);
-                        show_and_focus_hwnd(hwnd);
-                        let win_opt = main_win_cb.lock().ok().and_then(|g| *g);
-                        let ent_opt = main_ent_cb.lock().ok().and_then(|g| g.clone());
-                        if let (Some(wh), Some(ent)) = (win_opt, ent_opt) {
-                            let _ = cx.update_window(wh, |_, window, cx| {
-                                window.activate_window();
-                                ent.update(cx, |app, cx| {
-                                    app.open_install_for_app_id(&app_id, window, cx);
-                                });
-                            });
-                        }
-                    }
+                let hwnd = hwnd_cb.load(Ordering::SeqCst);
+                show_and_focus_hwnd(hwnd);
+                let win_opt = main_win_cb.lock().ok().and_then(|g| *g);
+                let ent_opt = main_ent_cb.lock().ok().and_then(|g| g.clone());
+                if let (Some(wh), Some(ent)) = (win_opt, ent_opt) {
+                    let _ = cx.update_window(wh, |_, window, cx| {
+                        window.activate_window();
+                        ent.update(cx, |app, cx| match cb {
+                            QuickLauncherCallback::OpenInstallInMain(id) => {
+                                app.open_install_for_app_id(&id, window, cx)
+                            }
+                            QuickLauncherCallback::SendToDevice(id) => app.start_send(Some(id), cx),
+                        });
+                    });
                 }
             }
         })
@@ -390,6 +427,7 @@ fn open_quick_launcher_window(
     callback_tx: tokio::sync::mpsc::UnboundedSender<QuickLauncherCallback>,
     icon_cache: Arc<UiIconCache>,
     ql_slot: Arc<Mutex<Option<AnyWindowHandle>>>,
+    devices: Vec<drydock_core::QuickLaunchItem>,
     cx: &mut App,
 ) {
     let width = px(660.0);
@@ -426,7 +464,7 @@ fn open_quick_launcher_window(
         let hwnd = extract_window_hwnd(window);
         show_and_focus_hwnd(hwnd);
         window.activate_window();
-        cx.new(|cx| QuickLauncherView::new(engine, tokio, callback_tx, icon_cache, window, cx))
+        cx.new(|cx| QuickLauncherView::new(engine, tokio, callback_tx, icon_cache, devices, window, cx))
     })
     .detach_and_log_err(cx);
 }

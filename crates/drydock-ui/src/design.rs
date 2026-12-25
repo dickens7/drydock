@@ -5,8 +5,8 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::{App, Div, Hsla, ParentElement, Styled, Window, div, px, rgb};
 
-pub const EDITION: &str = "WORKSPACE 06";
-pub const SIDEBAR_WIDTH: f32 = 216.0;
+pub const EDITION: &str = "WORKSPACE 07";
+pub const SIDEBAR_WIDTH: f32 = 212.0;
 
 pub fn apply(preference: ThemePreference, window: &mut Window, cx: &mut App) {
     let dark = preference == ThemePreference::Dark;
@@ -18,7 +18,7 @@ pub fn apply(preference: ThemePreference, window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         let color = |dark_hex, light_hex| Hsla::from(rgb(if dark { dark_hex } else { light_hex }));
         let c = &mut theme.colors;
-        c.background = color(0x10131b, 0xf4f6fb);
+        c.background = color(0x10151d, 0xf5f7fa);
         c.foreground = color(0xf3f6ff, 0x172039);
         c.secondary = color(0x1b202c, 0xffffff);
         c.secondary_foreground = c.foreground;
@@ -27,7 +27,7 @@ pub fn apply(preference: ThemePreference, window: &mut Window, cx: &mut App) {
         c.border = color(0x30384a, 0xdfe5ef);
         c.muted = color(0x272e3f, 0xebeff7);
         c.muted_foreground = color(0xa5b1c7, 0x566682);
-        c.primary = color(0x8db4ff, 0x285bdc);
+        c.primary = color(0x8db4ff, 0x2158cb);
         c.warning = color(0xffca74, 0x985509);
         c.warning_foreground = color(0x2a210c, 0xffffff);
         c.danger = color(0xff91a2, 0xba304c);

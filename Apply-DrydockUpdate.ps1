@@ -11,6 +11,8 @@ try {
 if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { return }
 $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $names = @('drydock.exe', 'drydock-helper.exe')
+# Receipts from Workspace 06 have no collaboration service.
+if ($receipt.files.PSObject.Properties.Name -contains 'freesyncd.exe') { $names += 'freesyncd.exe' }
 foreach ($name in $names) {
     $source = Join-Path $pending $name
     $expected = $receipt.files.$name
@@ -23,13 +25,18 @@ if ($ValidateOnly) { Write-Output 'Pending build checksums verified; no files re
 $running = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'drydock%.exe'" | Where-Object { $_.Name -ne 'drydock-pack.exe' })
 if ($running.Count -gt 0) { throw 'Drydock is still running. Exit it from the system tray before applying the prepared build.' }
 $destination = Join-Path $project 'target\debug'
+if ($names -contains 'freesyncd.exe') {
+    $liveService = Join-Path $destination 'freesyncd.exe'
+    $runningService = Get-CimInstance Win32_Process -Filter "Name = 'freesyncd.exe'" | Where-Object { $_.ExecutablePath -eq $liveService }
+    if ($runningService) { throw 'FreeSync is still running from this folder. Pause sharing and exit the old service before updating.' }
+}
 New-Item -ItemType Directory -Force -Path $destination | Out-Null
 $backup = Join-Path $project ('target\update-backups\' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $backup -Force | Out-Null
 $moved = @()
 $installed = @()
 try {
-    # Prepare both files on the destination volume before replacing either binary.
+    # Prepare all files on the destination volume before replacing any binary.
     foreach ($name in $names) {
         $incoming = Join-Path $destination ($name + '.incoming')
         Copy-Item -LiteralPath (Join-Path $pending $name) -Destination $incoming -Force

@@ -10,12 +10,17 @@ use gpui_kit::component::scroll::ScrollableElement;
 impl DrydockApp {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.active_tab {
+            NavTab::Home => "工作台",
+            NavTab::Devices => "我的设备",
+            NavTab::Screens => "屏幕布局",
+            NavTab::Clipboard => "共享剪贴板",
+            NavTab::Transfers => "文件传输",
             NavTab::Installed => "我的应用",
             NavTab::Store => "发现应用",
             NavTab::Github => "GitHub 订阅",
             NavTab::UnityProjects => "Unity 项目",
             NavTab::LocalApps => "本机应用",
-            NavTab::Tasks => "下载与任务",
+            NavTab::Tasks => "任务中心",
             NavTab::Settings => "偏好设置",
             NavTab::Packager => "发布中心",
         };
@@ -47,11 +52,20 @@ impl DrydockApp {
     ) -> impl IntoElement {
         let active = self.active_tab == tab;
         let rail = self.compact_navigation;
-        let tip = format!("{title}    Ctrl+{key}");
+        let tip = if key < 10 {
+            format!("{title}    Ctrl+{key}")
+        } else {
+            title.to_owned()
+        };
+        let count = match tab {
+            NavTab::Devices => self.sync.snapshot.pending.len(),
+            NavTab::Transfers => self.sync.active_count(),
+            _ => 0,
+        };
         let mut item = Button::new(id)
             .ghost()
             .w_full()
-            .h(px(if rail { 34.0 } else { 40.0 }))
+            .h(px(if rail { 34.0 } else { 35.0 }))
             .aria_selected(active)
             .accessibility_label(title)
             .tooltip(tip)
@@ -63,7 +77,14 @@ impl DrydockApp {
                         .items_center()
                         .gap_3()
                         .child(Icon::new(icon).small())
-                        .child(div().text_sm().child(title)),
+                        .child(div().text_sm().child(title))
+                        .when(count > 0, |r| {
+                            r.child(div().flex_1()).child(design::badge(
+                                count.to_string(),
+                                cx.theme().primary,
+                                cx,
+                            ))
+                        }),
                 )
             })
             .when(active, |b| {
@@ -85,77 +106,84 @@ impl DrydockApp {
 
     pub(super) fn render_sidebar(&self, rail: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let quick = self.desktop_tx.clone();
-        let group = |label: &'static str| {
+        let group = |label: &'static str, cx: &gpui_kit::App| {
             if rail {
                 div().mx_2().my_1().h(px(1.0)).bg(cx.theme().border)
             } else {
-                design::section_label(label, cx).pl_3().pt_3().pb_1()
+                design::section_label(label, cx).pl_3().pt_2().pb_1()
             }
         };
-        let work_label = group("工作区");
-        let admin_label = group("分发与维护");
-        let nav = v_flex()
-            .id("workspace-navigation")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .w_full()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(work_label)
-                    .child(self.workspace_nav(
-                        "nav-installed",
-                        IconName::LayoutDashboard,
-                        "我的应用",
-                        NavTab::Installed,
-                        1,
-                        cx,
-                    ))
-                    .child(self.workspace_nav("nav-store", IconName::Globe, "发现应用", NavTab::Store, 2, cx))
-                    .child(self.workspace_nav(
+        let mut links = v_flex().w_full().flex_shrink_0().gap(px(2.0));
+        for (label, entries) in [
+            (
+                "工作区",
+                [
+                    ("nav-home", IconName::Frame, "工作台", NavTab::Home, 0),
+                    ("nav-installed", IconName::Inbox, "我的应用", NavTab::Installed, 1),
+                    (
                         "nav-unity-proj",
                         IconName::Cpu,
                         "Unity 项目",
                         NavTab::UnityProjects,
                         3,
-                        cx,
-                    ))
-                    .child(self.workspace_nav(
-                        "nav-local",
-                        IconName::HardDrive,
-                        "本机应用",
-                        NavTab::LocalApps,
-                        4,
-                        cx,
-                    ))
-                    .child(admin_label)
-                    .child(self.workspace_nav(
-                        "nav-tasks",
-                        IconName::ArrowDown,
-                        "下载与任务",
-                        NavTab::Tasks,
-                        5,
-                        cx,
-                    ))
-                    .child(self.workspace_nav(
-                        "nav-github",
-                        IconName::Github,
-                        "GitHub 订阅",
-                        NavTab::Github,
-                        7,
-                        cx,
-                    ))
-                    .child(self.workspace_nav(
+                    ),
+                    ("nav-local", IconName::HardDrive, "本机应用", NavTab::LocalApps, 4),
+                ],
+            ),
+            (
+                "跨设备协同",
+                [
+                    ("nav-devices", IconName::Network, "我的设备", NavTab::Devices, 9),
+                    (
+                        "nav-screens",
+                        IconName::LayoutDashboard,
+                        "屏幕布局",
+                        NavTab::Screens,
+                        10,
+                    ),
+                    (
+                        "nav-clipboard",
+                        IconName::Copy,
+                        "共享剪贴板",
+                        NavTab::Clipboard,
+                        10,
+                    ),
+                    (
+                        "nav-transfers",
+                        IconName::ArrowUp,
+                        "文件传输",
+                        NavTab::Transfers,
+                        10,
+                    ),
+                ],
+            ),
+            (
+                "应用与分发",
+                [
+                    ("nav-store", IconName::Globe, "发现应用", NavTab::Store, 2),
+                    ("nav-github", IconName::Github, "GitHub 订阅", NavTab::Github, 7),
+                    ("nav-tasks", IconName::CircleCheck, "任务中心", NavTab::Tasks, 5),
+                    (
                         "nav-pack",
-                        IconName::Frame,
+                        IconName::SquareTerminal,
                         "发布中心",
                         NavTab::Packager,
                         8,
-                        cx,
-                    )),
-            );
+                    ),
+                ],
+            ),
+        ] {
+            links = links.child(group(label, cx));
+            for (id, icon, title, tab, key) in entries {
+                links = links.child(self.workspace_nav(id, icon, title, tab, key, cx));
+            }
+        }
+        let nav = v_flex()
+            .id("workspace-navigation")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(links);
         v_flex()
             .w(px(if rail {
                 design::RAIL_WIDTH
@@ -172,7 +200,7 @@ impl DrydockApp {
             .gap_2()
             .child(
                 h_flex()
-                    .h(px(if rail { 42.0 } else { 54.0 }))
+                    .h(px(42.0))
                     .flex_shrink_0()
                     .gap_3()
                     .items_center()
@@ -185,7 +213,7 @@ impl DrydockApp {
                 Button::new("sidebar-quick-launch")
                     .outline()
                     .w_full()
-                    .h(px(38.0))
+                    .h(px(35.0))
                     .icon(IconName::Search)
                     .accessibility_label("快速启动")
                     .when(!rail, |b| {
@@ -254,13 +282,15 @@ impl DrydockApp {
             .tasks
             .iter()
             .filter(|t| !t.phase.is_terminal())
-            .count();
+            .count()
+            + self.sync.active_count();
         let failed = self
             .snapshot
             .tasks
             .iter()
             .filter(|t| matches!(t.phase, TaskPhase::Failed | TaskPhase::Cancelled))
-            .count();
+            .count()
+            + self.sync.issue_count();
         let sources = self.snapshot.sources.iter().filter(|s| s.config.enabled);
         let online = sources
             .clone()
@@ -332,7 +362,7 @@ impl DrydockApp {
                     })
                     .when(failed > 0, |b| b.text_color(cx.theme().warning))
                     .label(task_label)
-                    .tooltip("查看下载与任务    Ctrl+5")
+                    .tooltip("查看任务中心    Ctrl+5")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(NavTab::Tasks, cx);
                         this.task_filter = if active == 0 && failed > 0 {
@@ -343,6 +373,18 @@ impl DrydockApp {
                     })),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("sync-status")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Network)
+                    .label(self.sync.summary())
+                    .when(!self.sync.snapshot.pending.is_empty(), |b| {
+                        b.text_color(cx.theme().warning)
+                    })
+                    .tooltip("跨设备协同    Ctrl+9")
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate(NavTab::Devices, cx))),
+            )
             .child(
                 Button::new("open-diagnostics")
                     .ghost()
@@ -370,9 +412,10 @@ impl DrydockApp {
             )
             .child(
                 Button::new("edition-info")
+                    .disabled(self.sync.preview())
                     .ghost()
                     .small()
-                    .label(format!("v{}  ·  06", env!("CARGO_PKG_VERSION")))
+                    .label(format!("v{}  ·  07", env!("CARGO_PKG_VERSION")))
                     .tooltip("复制当前版本、程序路径和数据目录")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let executable = std::env::current_exe()

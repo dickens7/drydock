@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Drydock" Manufacturer="dickens7" Version="$(var.Version)"
+           UpgradeCode="9F676BF4-97C9-4C18-9274-C406A5F7CC42"
+           Scope="perUser" InstallerVersion="500" Compressed="yes">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Drydock is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="Drydock.ico" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="Drydock.ico" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Drydock" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Desktop" Title="Drydock" Level="1">
+      <ComponentGroupRef Id="DesktopFiles" />
+    </Feature>
+
+    <!-- HKCU key paths keep installation and repair scoped to this user. -->
+    <ComponentGroup Id="DesktopFiles" Directory="INSTALLFOLDER">
+      <Component Id="DrydockExe" Guid="67261293-E18E-4D54-84FA-B22EF7D6A720">
+        <File Id="DrydockExe" Source="$(var.Payload)\drydock.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="DrydockExe" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+        <Shortcut Id="LaunchDrydock" Directory="ProgramMenuFolder" Name="Drydock"
+                  Target="[#DrydockExe]" WorkingDirectory="INSTALLFOLDER" Icon="Drydock.ico" />
+        <RemoveFolder Id="RemoveDrydock" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveEmptyPrograms" Directory="UserPrograms" On="uninstall" />
+      </Component>
+      <Component Id="Helper" Guid="8CB46C30-EB38-43D5-8C7A-E1784B768741">
+        <File Id="Helper" Source="$(var.Payload)\drydock-helper.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="Helper" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+      <Component Id="Packager" Guid="4E984EB3-C26C-4193-A4FF-0D82CAF55D27">
+        <File Id="Packager" Source="$(var.Payload)\drydock-pack.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="Packager" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+      <Component Id="FreeSyncDaemon" Guid="37B483D2-4194-46C9-BE23-5FBDCB1F56E5">
+        <File Id="FreeSyncDaemon" Source="$(var.Payload)\freesyncd.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="FreeSyncDaemon" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+      <Component Id="Readme" Guid="95D7133B-E6A2-4139-A8BA-491D302860CC">
+        <File Id="Readme" Source="$(var.Payload)\README.md" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="Readme" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+      <Component Id="CollaborationGuide" Guid="632F5D7F-6877-46BC-8F28-652280381B63">
+        <File Id="CollaborationGuide" Source="$(var.Payload)\FREESYNC.md" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="CollaborationGuide" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+      <Component Id="DrydockLicense" Guid="E6FF2D51-9DB2-42E4-92F2-3B8C23A4D0CF">
+        <File Id="DrydockLicense" Source="$(var.Payload)\LICENSE" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="DrydockLicense" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+      <Component Id="FreeSyncLicense" Guid="2CFEAE0A-170D-41AF-B6E3-E5929F711622">
+        <File Id="FreeSyncLicense" Source="$(var.Payload)\LICENSE-FreeSync.txt" />
+        <RegistryValue Root="HKCU" Key="Software\Drydock\Installer" Name="FreeSyncLicense" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>

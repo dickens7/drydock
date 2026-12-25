@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.dickens7.drydock</string>
+    <key>CFBundleName</key>
+    <string>Drydock</string>
+    <key>CFBundleDisplayName</key>
+    <string>Drydock</string>
+    <key>CFBundleExecutable</key>
+    <string>Drydock</string>
+    <key>CFBundleIconFile</key>
+    <string>Drydock.icns</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Drydock 通过局域网发现并连接受信任的电脑，用于共享键鼠、剪贴板和文件。</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_freesync._tcp</string>
+    </array>
+</dict>
+</plist>

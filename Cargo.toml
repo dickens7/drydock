@@ -7,8 +7,11 @@ members = [
     "crates/drydock-core",
     "crates/drydock-ui",
     "apps/drydock-helper",
+    "apps/drydock-mac",
     "tools/drydock-pack",
     "xtask",
+    "vendor/freesync/apps/freesyncd",
+    "vendor/freesync/crates/*",
 ]
 
 [workspace.package]
@@ -32,6 +35,7 @@ drydock-win = { path = "crates/drydock-win" }
 drydock-transport = { path = "crates/drydock-transport" }
 drydock-core = { path = "crates/drydock-core" }
 
+freesync-ipc = { path = "vendor/freesync/crates/freesync-ipc" }
 gpui-kit = "1.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }

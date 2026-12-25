@@ -33,6 +33,15 @@ impl DrydockApp {
                 visible.push((task, group));
             }
         }
+        let downloads_done = completed;
+        let transfers = &self.sync.snapshot.transfers;
+        for t in transfers {
+            match super::sync_view::transfer_group(t) {
+                TaskFilter::Active => running += 1,
+                TaskFilter::Issues => issues += 1,
+                _ => completed += 1,
+            }
+        }
         // Stable within each group, newest first. Don't put an empty queue before a failure.
         visible.sort_by_key(|(_, group)| match group {
             TaskFilter::Active => 0,
@@ -41,7 +50,11 @@ impl DrydockApp {
         });
         let mut bar = design::segment(cx).flex_wrap();
         for (id, label, filter) in [
-            ("tasks-all", format!("全部  {}", tasks.len()), TaskFilter::All),
+            (
+                "tasks-all",
+                format!("全部  {}", tasks.len() + transfers.len()),
+                TaskFilter::All,
+            ),
             ("tasks-running", format!("进行中  {running}"), TaskFilter::Active),
             ("tasks-issues", format!("待处理  {issues}"), TaskFilter::Issues),
             ("tasks-done", format!("已完成  {completed}"), TaskFilter::Done),
@@ -66,8 +79,8 @@ impl DrydockApp {
                     .gap_3()
                     .flex_wrap()
                     .child(design::heading(
-                        "下载与任务",
-                        "保留本次运行的记录。重试前可以重新检查安装位置和组件。",
+                        "任务中心",
+                        "查看应用安装、更新和跨设备文件传输的进度。",
                         cx,
                     ))
                     .child(
@@ -75,9 +88,9 @@ impl DrydockApp {
                             .outline()
                             .small()
                             .icon(IconName::Delete)
-                            .label("清除已完成")
-                            .disabled(completed == 0)
-                            .tooltip("仅清除成功记录；失败任务和重试信息会保留")
+                            .label("清除已完成的安装记录")
+                            .disabled(downloads_done == 0)
+                            .tooltip("只清理应用任务，保留跨设备传输记录")
                             .on_click(cx.listener(|this, _, _, _| {
                                 let engine = Arc::clone(&this.engine);
                                 this.tokio.spawn(async move {
@@ -87,8 +100,23 @@ impl DrydockApp {
                     ),
             )
             .child(h_flex().child(bar));
-        if visible.is_empty() {
-            let empty = tasks.is_empty();
+        let mut cross: Vec<_> = transfers
+            .iter()
+            .filter(|t| {
+                self.task_filter == TaskFilter::All || self.task_filter == super::sync_view::transfer_group(t)
+            })
+            .collect();
+        cross.sort_by_key(|t| !crate::sync_bridge::active(t));
+        if !cross.is_empty() {
+            view = view
+                .child(design::section_label("跨设备传输", cx))
+                .child(self.sync_feedback(cx));
+            for (i, t) in cross.iter().enumerate() {
+                view = view.child(self.transfer_row(i, t, cx));
+            }
+        }
+        if visible.is_empty() && cross.is_empty() {
+            let empty = tasks.is_empty() && transfers.is_empty();
             let (title, help) = if empty {
                 ("暂时没有任务", "从应用库安装或更新应用后，可以在这里查看进度。")
             } else {
@@ -122,6 +150,9 @@ impl DrydockApp {
                         ),
                     ),
             );
+        }
+        if !visible.is_empty() && !cross.is_empty() {
+            view = view.child(design::section_label("应用与更新", cx));
         }
         let mut previous = None;
         for (task, group) in visible {

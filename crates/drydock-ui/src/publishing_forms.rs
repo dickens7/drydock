@@ -152,6 +152,14 @@ impl PackagerView {
                         },
                         cx,
                     ))
+                    .when(!self.p_directory && !input.is_empty(), |body| {
+                        body.child(h_flex().child(self.send_package_button(
+                            "share-portable",
+                            "发送分发包到设备…",
+                            PathBuf::from(&input),
+                            cx,
+                        )))
+                    })
                     .when(self.p_directory, |body| {
                         body.child(self.path_row(
                             "启动程序 · 必须位于应用目录内",

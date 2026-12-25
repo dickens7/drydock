@@ -80,7 +80,13 @@ impl PackagerView {
                 scan.editor_relative_path,
                 format_bytes(scan.editor_size)
             )));
-            for module in &scan.modules {
+            rows = rows.child(h_flex().child(self.send_package_button(
+                "sync-editor",
+                "发送编辑器安装包…",
+                PathBuf::from(&source).join(&scan.editor_relative_path),
+                cx,
+            )));
+            for (index, module) in scan.modules.iter().enumerate() {
                 rows = rows.child(
                     v_flex()
                         .p_2()
@@ -97,7 +103,13 @@ impl PackagerView {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(module.relative_path.clone()),
-                        ),
+                        )
+                        .child(h_flex().child(self.send_package_button(
+                            format!("sync-module-{index}"),
+                            "发送此模块…",
+                            PathBuf::from(&source).join(&module.relative_path),
+                            cx,
+                        ))),
                 );
             }
             for path in &scan.unrecognized_files {

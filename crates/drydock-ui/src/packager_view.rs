@@ -71,6 +71,9 @@ impl BrowseSpec {
 }
 
 /// Graphical repository packager view unlocked when launching `drydock --pack`.
+pub struct SharePackage(pub PathBuf);
+impl gpui_kit::gpui::EventEmitter<SharePackage> for PackagerView {}
+
 pub struct PackagerView {
     engine: Arc<Engine>,
     tokio: TokioHandle,
@@ -317,6 +320,22 @@ impl PackagerView {
         view
     }
 
+    fn send_package_button(
+        &self,
+        id: impl Into<String>,
+        label: &'static str,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(gpui_kit::SharedString::from(id.into()))
+            .outline()
+            .small()
+            .icon(IconName::ArrowUp)
+            .label(label)
+            .tooltip("在文件传输页选择接收设备并确认发送")
+            .disabled(self.busy || !path.is_absolute())
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(SharePackage(path.clone()))))
+    }
     fn run_bg<F>(&mut self, work: F, cx: &mut Context<Self>)
     where
         F: FnOnce() -> Result<String, String> + Send + 'static,

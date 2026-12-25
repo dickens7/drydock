@@ -5,6 +5,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 pub enum DesktopEvent {
     ShowMainWindow,
     ShowPackagerWindow,
+    ShowDevices,
+    SendFile,
+    SetSharingPaused(bool),
     ToggleQuickLauncher,
     RefreshCatalog,
     LaunchApp(String),
@@ -38,12 +41,17 @@ mod imp {
     const MENU_QUICK_LAUNCH: &str = "drydock.quick_launch";
     const MENU_SHOW_MAIN: &str = "drydock.show_main";
     const MENU_REFRESH: &str = "drydock.refresh";
+    const DEVICES: &str = "drydock.devices";
+    const SEND: &str = "drydock.send";
+    const PAUSE: &str = "drydock.pause";
+    const RESUME: &str = "drydock.resume";
     const MENU_QUIT: &str = "drydock.quit";
     const MENU_APP_PREFIX: &str = "drydock.app:";
 
     enum Command {
         UpdateHotkey(String),
         UpdateRecent(Vec<RecentAppMenuItem>),
+        Collaboration(Option<(bool, usize, usize)>),
         Shutdown,
     }
 
@@ -90,6 +98,15 @@ mod imp {
                     }
                     MENU_SHOW_MAIN => {
                         let _ = tx_menu.send(DesktopEvent::ShowMainWindow);
+                    }
+                    DEVICES => {
+                        let _ = tx_menu.send(DesktopEvent::ShowDevices);
+                    }
+                    SEND => {
+                        let _ = tx_menu.send(DesktopEvent::SendFile);
+                    }
+                    PAUSE | RESUME => {
+                        let _ = tx_menu.send(DesktopEvent::SetSharingPaused(id == PAUSE));
                     }
                     MENU_REFRESH => {
                         let _ = tx_menu.send(DesktopEvent::RefreshCatalog);
@@ -152,12 +169,19 @@ mod imp {
             self.send_cmd(Command::UpdateRecent(recent));
         }
 
+        pub fn collaboration(&self, state: Option<(bool, usize, usize)>) {
+            self.send_cmd(Command::Collaboration(state));
+        }
         pub fn shutdown(&self) {
             self.send_cmd(Command::Shutdown);
         }
     }
 
-    fn build_tray_menu(hotkey_label: &str, recent: &[RecentAppMenuItem]) -> Menu {
+    fn build_tray_menu(
+        hotkey_label: &str,
+        recent: &[RecentAppMenuItem],
+        sharing: Option<(bool, usize, usize)>,
+    ) -> Menu {
         let menu = Menu::new();
         let quick_label = if hotkey_label.trim().is_empty() {
             "快速启动".to_owned()
@@ -176,6 +200,23 @@ mod imp {
             let _ = menu.append(&PredefinedMenuItem::separator());
         }
 
+        let title = match sharing {
+            Some((_, _, count)) if count > 0 => format!("我的设备 · {count} 个配对请求"),
+            Some((true, ..)) => "我的设备 · 已暂停".into(),
+            Some((false, count, _)) => format!("我的设备 · {count} 台已连接"),
+            None => "跨设备协同…".into(),
+        };
+        let _ = menu.append(&MenuItem::with_id(DEVICES, title, true, None));
+        if let Some((paused, count, _)) = sharing {
+            let (action, label) = if paused {
+                (RESUME, "恢复共享")
+            } else {
+                (PAUSE, "暂停共享")
+            };
+            let _ = menu.append(&MenuItem::with_id(action, label, true, None));
+            let _ = menu.append(&MenuItem::with_id(SEND, "发送文件…", !paused && count > 0, None));
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id(MENU_REFRESH, "刷新分发源", true, None));
         let _ = menu.append(&MenuItem::with_id(MENU_QUIT, "退出 Drydock", true, None));
         menu
@@ -212,7 +253,8 @@ mod imp {
             .as_ref()
             .and_then(|mgr| register_hotkey_str(mgr, &current_hotkey_label));
 
-        let initial_menu = build_tray_menu(&current_hotkey_label, &current_recent);
+        let mut sharing = None;
+        let initial_menu = build_tray_menu(&current_hotkey_label, &current_recent, sharing);
         let tray_icon = Icon::from_rgba(icon_rgba_32.to_vec(), 32, 32)
             .ok()
             .and_then(|icon| {
@@ -249,15 +291,25 @@ mod imp {
                             }
                             current_hotkey_label = new_spec;
                             if let Some(tray) = &tray_icon {
-                                let menu = build_tray_menu(&current_hotkey_label, &current_recent);
+                                let menu = build_tray_menu(&current_hotkey_label, &current_recent, sharing);
                                 tray.set_menu(Some(Box::new(menu)));
                             }
                         }
                         Command::UpdateRecent(items) => {
                             current_recent = items;
                             if let Some(tray) = &tray_icon {
-                                let menu = build_tray_menu(&current_hotkey_label, &current_recent);
+                                let menu = build_tray_menu(&current_hotkey_label, &current_recent, sharing);
                                 tray.set_menu(Some(Box::new(menu)));
+                            }
+                        }
+                        Command::Collaboration(state) => {
+                            if sharing != state {
+                                sharing = state;
+                                if let Some(tray) = tray_icon.as_ref() {
+                                    let menu =
+                                        build_tray_menu(&current_hotkey_label, &current_recent, sharing);
+                                    tray.set_menu(Some(Box::new(menu)));
+                                }
                             }
                         }
                         Command::Shutdown => {
@@ -306,6 +358,7 @@ mod imp {
 
         pub fn update_hotkey(&self, _hotkey: String) {}
         pub fn update_recent_apps(&self, _recent: Vec<RecentAppMenuItem>) {}
+        pub fn collaboration(&self, _state: Option<(bool, usize, usize)>) {}
         pub fn shutdown(&self) {}
     }
 }
@@ -335,6 +388,10 @@ impl DesktopService {
 
     pub fn update_recent_apps(&self, recent: Vec<RecentAppMenuItem>) {
         self.inner.update_recent_apps(recent);
+    }
+
+    pub fn collaboration(&self, state: Option<(bool, usize, usize)>) {
+        self.inner.collaboration(state);
     }
 
     pub fn shutdown(&self) {

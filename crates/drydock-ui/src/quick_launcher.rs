@@ -31,6 +31,7 @@ enum Scope {
     Ready,
     Projects,
     Catalog,
+    Devices,
 }
 
 fn results(items: &[QuickLaunchItem], query: &str, scope: Scope) -> Vec<QuickLaunchItem> {
@@ -49,6 +50,7 @@ fn results(items: &[QuickLaunchItem], query: &str, scope: Scope) -> Vec<QuickLau
                         | QuickLaunchKind::StartMenu
                 ),
                 Scope::Projects => matches!(item.kind, QuickLaunchKind::UnityProject),
+                Scope::Devices => matches!(item.kind, QuickLaunchKind::Device),
                 Scope::Catalog => matches!(item.kind, QuickLaunchKind::DrydockCatalog),
             })
             .cloned()
@@ -66,6 +68,7 @@ fn results(items: &[QuickLaunchItem], query: &str, scope: Scope) -> Vec<QuickLau
 #[derive(Debug, Clone)]
 pub enum QuickLauncherCallback {
     OpenInstallInMain(String),
+    SendToDevice(String),
 }
 
 pub struct QuickLauncherView {
@@ -92,19 +95,22 @@ impl QuickLauncherView {
         tokio: TokioHandle,
         callback_tx: UnboundedSender<QuickLauncherCallback>,
         icon_cache: Arc<UiIconCache>,
+        devices: Vec<QuickLaunchItem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let snap = engine.snapshot();
         apply_theme_preference(snap.config.ui.theme, window, cx);
 
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、项目或拼音首字母"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、项目、在线设备或拼音首字母"));
 
         let fh = input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
 
         let file_icons = Arc::clone(&snap.file_icons);
-        let all_items = build_quick_launch_items(&snap, engine.layout());
+        let mut all_items = build_quick_launch_items(&snap, engine.layout());
+        all_items.extend_from_slice(&devices);
         let filtered = results(&all_items, "", Scope::All);
 
         let input_sub = cx.subscribe_in(&input, window, |this, state, ev, window, cx| match ev {
@@ -128,7 +134,8 @@ impl QuickLauncherView {
         cx.spawn(async move |this, cx| {
             while snap_rx.changed().await.is_ok() {
                 let next_snap = snap_rx.borrow().clone();
-                let next_items = build_quick_launch_items(&next_snap, eng_sub.layout());
+                let mut next_items = build_quick_launch_items(&next_snap, eng_sub.layout());
+                next_items.extend_from_slice(&devices);
                 if this
                     .update(cx, |view, cx| {
                         let q = view.input.read(cx).value().to_string();
@@ -228,6 +235,11 @@ impl QuickLauncherView {
         }
 
         match item.kind {
+            QuickLaunchKind::Device => {
+                let _ = self
+                    .callback_tx
+                    .send(QuickLauncherCallback::SendToDevice(item.app_id));
+            }
             QuickLaunchKind::DrydockCatalog => {
                 let _ = self
                     .callback_tx
@@ -255,11 +267,12 @@ impl QuickLauncherView {
 
     fn handle_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
-            key @ ("1" | "2" | "3" | "4") if ev.keystroke.modifiers.control => {
+            key @ ("1" | "2" | "3" | "4" | "5") if ev.keystroke.modifiers.control => {
                 let scope = match key {
                     "2" => Scope::Ready,
                     "3" => Scope::Projects,
                     "4" => Scope::Catalog,
+                    "5" => Scope::Devices,
                     _ => Scope::All,
                 };
                 self.switch_scope(scope, window, cx);
@@ -320,6 +333,7 @@ impl Render for QuickLauncherView {
             for (idx, item) in self.filtered.iter().enumerate() {
                 let selected = idx == self.selected_index;
                 let (icon_name, kind_tag) = match item.kind {
+                    QuickLaunchKind::Device => (IconName::Network, Tag::success().xsmall().child("已连接")),
                     QuickLaunchKind::UnityProject => (
                         IconName::Cpu,
                         Tag::info().xsmall().outline().child(item.source_label.clone()),
@@ -342,6 +356,7 @@ impl Render for QuickLauncherView {
                 let action_hint = match item.kind {
                     QuickLaunchKind::DrydockCatalog => "查看安装选项",
                     QuickLaunchKind::UnityProject => "打开项目",
+                    QuickLaunchKind::Device => "发送文件…",
                     _ => "启动",
                 };
 
@@ -460,6 +475,7 @@ impl Render for QuickLauncherView {
             ("ql-local", "可启动", Scope::Ready, "Ctrl+2"),
             ("ql-project", "Unity 项目", Scope::Projects, "Ctrl+3"),
             ("ql-store", "待安装", Scope::Catalog, "Ctrl+4"),
+            ("ql-devices", "设备", Scope::Devices, "Ctrl+5"),
         ] {
             scopes = scopes.child(
                 crate::design::segment_button(id, title, self.scope == scope, cx)

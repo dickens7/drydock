@@ -164,6 +164,17 @@ impl DrydockApp {
                                             cx.notify();
                                         })),
                                 )
+                                .child(
+                                    Button::new(SharedString::from(format!("share-custom-{}", app.id)))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ArrowUp)
+                                        .accessibility_label("发送程序文件到设备")
+                                        .tooltip("发送此文件到设备…")
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            app.review_file(exe_path_buf.clone(), cx)
+                                        })),
+                                )
                                 .when_some(open_dir, |el, dir| {
                                     el.child(
                                         Button::new(SharedString::from(format!("dir-custom-{}", app.id)))

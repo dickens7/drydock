@@ -1,0 +1,140 @@
+name: Build Drydock desktop
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.number }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check packaging rules
+        run: |
+          bash -n scripts/package-macos.sh
+          python3 -m unittest discover -s scripts -p 'test_release.py'
+      - name: Resolve one installer version for all platforms
+        id: version
+        run: |
+          number=$(python3 scripts/release.py version)
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: prepare
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      DRYDOCK_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Build and verify MSI and portable ZIP
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drydock-windows-x86_64
+          path: target/packages/windows-x86_64/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  macos:
+    needs: prepare
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      DRYDOCK_VERSION: ${{ needs.prepare.outputs.version }}
+      DRYDOCK_ARCH: ${{ matrix.arch }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_BUILD_JOBS: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Check native build environment
+        run: |
+          test "$(uname -m)" = "$DRYDOCK_ARCH"
+          xcodebuild -version
+          if ! xcrun --sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun --sdk macosx metal --version
+          fi
+      - name: Test Mac client and shared collaboration stack
+        run: cargo test --locked -p drydock-mac -p freesyncd -p 'freesync-*'
+      - name: Build and verify the app, PKG and DMG
+        run: bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drydock-macos-${{ matrix.arch }}
+          path: target/packages/macos-${{ matrix.arch }}/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: drydock-*
+          path: release
+          merge-multiple: true
+      - name: Verify all three builds and collect checksums
+        run: python3 scripts/release.py verify release
+      - name: Publish one release for this tag
+        uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            release/drydock-windows-x86_64.msi
+            release/drydock-windows-x86_64.zip
+            release/drydock-macos-arm64.pkg
+            release/drydock-macos-arm64.dmg
+            release/drydock-macos-x86_64.pkg
+            release/drydock-macos-x86_64.dmg
+            release/SHA256SUMS.txt

@@ -1088,6 +1088,7 @@ impl DrydockApp {
         if let Some(installed) = installed {
             let dir = self.engine.layout().resolve_stored_path(&installed.install_dir);
             let open = dir.clone();
+            let share_dir = dir.clone();
             let copy = dir.display().to_string();
             let reloc_id = app.id.clone();
             let reloc_name = app.name.clone();
@@ -1119,6 +1120,20 @@ impl DrydockApp {
                                         .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                                         }),
+                                )
+                                .child(
+                                    Button::new("details-send")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ArrowUp)
+                                        .label("发送目录中的文件…")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            window.close_dialog(cx);
+                                            this.expanded_app_menu = None;
+                                            this.navigate(NavTab::Transfers, cx);
+                                            this.sync.recipient = None;
+                                            this.choose_send_file(Some(share_dir.clone()), cx);
+                                        })),
                                 )
                                 .when(app.kind != AppKind::Installer, |row| {
                                     row.child(

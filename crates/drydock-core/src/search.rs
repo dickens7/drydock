@@ -10,6 +10,8 @@ pub enum QuickLaunchKind {
     CustomLocal,
     StartMenu,
     UnityProject,
+    /// A live session. Selection opens a reviewed file handoff, never a process.
+    Device,
 }
 
 /// Unified launchable or installable entry displayed in the Quick Launcher (`Alt+Space`).
@@ -301,6 +303,7 @@ pub fn search_quick_launch(
                 QuickLaunchKind::DrydockInstalled => 180,
                 QuickLaunchKind::CustomLocal => 150,
                 QuickLaunchKind::StartMenu => 110,
+                QuickLaunchKind::Device => 130,
                 QuickLaunchKind::DrydockCatalog => 20,
             };
 

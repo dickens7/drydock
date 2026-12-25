@@ -1,3 +1,7 @@
+#[path = "collaboration.rs"]
+mod collaboration;
+#[path = "home_view.rs"]
+mod home_view;
 #[path = "library_view.rs"]
 mod library_view;
 #[path = "local_view.rs"]
@@ -8,6 +12,8 @@ mod operation_dialog;
 mod preferences;
 #[path = "shell_view.rs"]
 mod shell_view;
+#[path = "sync_view.rs"]
+mod sync_view;
 #[path = "task_view.rs"]
 mod task_view;
 #[path = "unity_install_view.rs"]
@@ -73,7 +79,12 @@ enum TaskFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
-    /// Default home view: only installed apps for fast everyday launching.
+    Home,
+    Devices,
+    Screens,
+    Clipboard,
+    Transfers,
+    /// Installed apps for everyday launching.
     Installed,
     /// Discover & install apps from all connected distribution sources.
     Store,
@@ -147,6 +158,7 @@ struct PendingUninstallDialog {
 }
 
 pub struct DrydockApp {
+    sync: collaboration::Collaboration,
     engine: Arc<Engine>,
     tokio: TokioHandle,
     single_instance: Arc<Mutex<Option<SingleInstanceGuard>>>,
@@ -231,6 +243,7 @@ impl DrydockApp {
         install_req_tx: UnboundedSender<QuickLauncherCallback>,
         icon_cache: Arc<UiIconCache>,
         packager_enabled: bool,
+        sync_access: crate::sync_bridge::Access,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -303,6 +316,10 @@ impl DrydockApp {
             None
         };
 
+        let mut subscriptions = vec![search_sub, store_search_sub, sm_search_sub];
+        if let Some(view) = &packager_view {
+            subscriptions.push(Self::package_handoffs(view, cx))
+        }
         let github_view = cx.new(|cx| {
             GithubView::new(
                 Arc::clone(&engine),
@@ -368,12 +385,14 @@ impl DrydockApp {
         let initial_tab = if packager_enabled {
             NavTab::Packager
         } else {
-            NavTab::Installed
+            NavTab::Home
         };
+        let sync = collaboration::Collaboration::new(&tokio, sync_access, window, cx);
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         Self {
+            sync,
             engine,
             tokio,
             single_instance,
@@ -434,7 +453,7 @@ impl DrydockApp {
             new_source_kind: SourceKind::Smb,
             settings_section: SettingsSection::Repositories,
             status_toast: None,
-            _subscriptions: vec![search_sub, store_search_sub, sm_search_sub],
+            _subscriptions: subscriptions,
         }
     }
 
@@ -503,11 +522,20 @@ impl DrydockApp {
         });
     }
 
+    fn package_handoffs(view: &Entity<PackagerView>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(
+            view,
+            |app, _, request: &crate::packager_view::SharePackage, cx| app.review_file(request.0.clone(), cx),
+        )
+    }
+
     pub fn open_packager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.packager_view.is_none() {
             let engine = Arc::clone(&self.engine);
             let tokio = self.tokio.clone();
-            self.packager_view = Some(cx.new(|cx| PackagerView::new(engine, tokio, window, cx)));
+            let view = cx.new(|cx| PackagerView::new(engine, tokio, window, cx));
+            self._subscriptions.push(Self::package_handoffs(&view, cx));
+            self.packager_view = Some(view);
         }
         self.packager_enabled = true;
         self.navigate(NavTab::Packager, cx);
@@ -1207,7 +1235,7 @@ impl DrydockApp {
                     .child(if installer {
                         "安装位置由系统安装器决定，可能需要管理员授权。"
                     } else {
-                        "使用独立的应用目录，确认后可在「下载与任务」中查看进度。"
+                        "使用独立的应用目录，确认后可在「任务中心」中查看进度。"
                     }),
             )
             .child(
@@ -1499,6 +1527,10 @@ impl Render for DrydockApp {
             }
         }
         let body = match self.active_tab {
+            NavTab::Home => self.render_dashboard(cx).into_any_element(),
+            NavTab::Devices | NavTab::Screens | NavTab::Clipboard | NavTab::Transfers => {
+                self.render_collaboration(cx).into_any_element()
+            }
             NavTab::Installed => self.render_installed_home_view(cx).into_any_element(),
             NavTab::Store => self.render_store_view(cx).into_any_element(),
             NavTab::Github => self.github_view.clone().into_any_element(),

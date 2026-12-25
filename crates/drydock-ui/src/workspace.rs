@@ -66,6 +66,8 @@ impl DrydockApp {
         self.expanded_app_menu = None;
         if self.active_tab != tab {
             self.library_filters_open = false;
+            self.sync.confirm_revoke = None;
+            self.sync.feedback = None;
         }
         if tab == NavTab::Tasks {
             self.task_filter = super::TaskFilter::All;
@@ -159,12 +161,24 @@ impl DrydockApp {
                 cx.notify();
                 true
             }
+            "0" | "9" if control => {
+                self.navigate(if key == "0" { NavTab::Home } else { NavTab::Devices }, cx);
+                true
+            }
             "7" if control => {
                 self.navigate(NavTab::Github, cx);
                 true
             }
             "8" if control => {
                 self.open_packager(window, cx);
+                true
+            }
+            "f5" if matches!(
+                self.active_tab,
+                NavTab::Devices | NavTab::Clipboard | NavTab::Transfers | NavTab::Screens
+            ) =>
+            {
+                self.sync_action(crate::sync_bridge::Action::Refresh, cx);
                 true
             }
             "f5" => {

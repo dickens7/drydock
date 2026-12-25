@@ -372,9 +372,9 @@ flowchart TD
 1. **Linux 远程机（日常高频开发与测试）**：
    - 通过 `cargo xtask ci` 运行 `fmt`、`clippy`、`cargo test --workspace`，完整覆盖 `drydock-manifest`、`drydock-transport`（HTTP Mock + 本地目录模拟 SMB）、`drydock-core`、`drydock-pack`。
    - `drydock-win` 在非 Windows 目标提供安全 Stub/Mock 实现，保证逻辑层测试全绿。
-2. **GitHub Actions `windows-latest`（真机编译与发布）**：
-   - `ci.yml`：每次 Push / PR 在 `windows-latest` 上真实编译 `drydock.exe` 与 `drydock-helper.exe`，跑 Windows 专属单测并上传可下载测试的 Artifact。
-   - `release.yml`：推送 `v*` tag 时自动编译、计算 SHA256、使用 Secrets 中的 Ed25519 私钥签名并生成 `launcher.json` + `launcher.json.sig`，发布到 GitHub Release。
+2. **桌面安装包和发布** 由 [build-desktop.yml](../.github/workflows/build-desktop.yml) 统一管理。
+   - Windows x64 运行工作区测试，打包并解包校验 MSI 和 ZIP。Mac 在 Apple Silicon 和 Intel 两类运行器上测试协同客户端和共享服务，打包 PKG 和 DMG。
+   - 推送 `main` 或手动运行生成构建产物。推送 `v*` 标签时，三个目标通过后再合并校验值并发布一次 Release。构建任务仅读取仓库，只有发布任务有写权限。启动器自更新清单沿用独立流程。
 
 ---
 
